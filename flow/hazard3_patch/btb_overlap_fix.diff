@@ -1,0 +1,91 @@
+diff --git a/hdl/hazard3_core.v b/hdl/hazard3_core.v
+index 84b748b..fa36e35 100644
+--- a/hdl/hazard3_core.v
++++ b/hdl/hazard3_core.v
+@@ -945,8 +945,15 @@ assign x_btb_set = |BRANCH_PREDICTOR && (
+ 	(d_branchcond == BCOND_NZERO || d_branchcond == BCOND_ZERO)
+ );
+ 
++// Decode issues a branch-to-self when a 32-bit instruction has only one half
++// tagged as a predicted branch (partial_predicted_branch in hazard3_decode.v, same
++// expression): the instruction is refetched and runs again. This refetch is not a
++// retirement. Also clear the BTB on it: otherwise the refetch is tagged again and
++// the core livelocks (ZeroHazard fix, Wren6991/Hazard3#55).
++wire x_predbranch_refetch = |BRANCH_PREDICTOR && !d_starved && fd_cir_is_32bit && ^fd_cir_predbranch;
++
+ assign x_btb_clear = d_fence_i || (m_trap_enter_vld && m_trap_enter_rdy) || (|BRANCH_PREDICTOR && (
+-	x_branch_was_predicted && x_jump_req_unchecked
++	|fd_cir_predbranch && x_jump_req_unchecked
+ ));
+ 
+ assign x_btb_set_src_addr = d_pc;
+@@ -1131,7 +1138,7 @@ wire x_except_counts_as_retire =
+ 	x_except == EXCEPT_ECALL_M ||
+ 	x_except == EXCEPT_ECALL_U;
+ 
+-assign x_instr_ret = |df_cir_use && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
++assign x_instr_ret = |df_cir_use && !x_predbranch_refetch && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
+ 
+ assign m_dphase_in_flight = xm_memop != MEMOP_NONE && xm_memop != MEMOP_AMO;
+ 
+diff --git a/hdl/hazard3_frontend.v b/hdl/hazard3_frontend.v
+index 330fe78..1ff035e 100644
+--- a/hdl/hazard3_frontend.v
++++ b/hdl/hazard3_frontend.v
+@@ -314,9 +314,12 @@ wire btb_match_word = |BRANCH_PREDICTOR && btb_valid && (
+ // Catch case where predicted-taken branch instruction extends into next word:
+ wire btb_src_overhanging    = btb_src_size && btb_src_addr[1];
+ 
+-// Suppress case where we have jumped immediately after a word-aligned halfword-sized
+-// branch, and the jump target went into fetch_addr due to an address-phase hold:
+-wire btb_jumped_beyond      = !btb_src_size && !btb_src_addr[1] && !mem_aph_hwvld[0];
++// Suppress case where we have jumped past the start of a word-aligned branch,
++// and the jump target went into fetch_addr due to an address-phase hold. For a
++// halfword-sized branch we jumped beyond it; for a word-sized branch we jumped
++// into its second halfword, which is a different instruction (ZeroHazard fix,
++// Wren6991/Hazard3#55): the prediction does not apply, so don't tag it either.
++wire btb_jumped_beyond      = !btb_src_addr[1] && !mem_aph_hwvld[0];
+ 
+ wire btb_match_current_addr = btb_match_word && !btb_src_overhanging && !btb_jumped_beyond;
+ wire btb_match_next_addr    = btb_match_word && btb_src_overhanging;
+@@ -480,7 +483,7 @@ always @ (posedge clk or negedge rst_n) begin
+ 				};
+ 			end
+ 			mem_data_predbranch <=
+-				|BRANCH_PREDICTOR && btb_match_word ? (
++				|BRANCH_PREDICTOR && btb_match_word && !btb_jumped_beyond ? (
+ 					btb_src_addr[1] ? 2'b10 :
+ 					btb_src_size    ? 2'b11 : 2'b01
+ 				) :
+diff --git a/hdl/hazard3_rvfi_monitor.vh b/hdl/hazard3_rvfi_monitor.vh
+index 586bae0..6ce43cc 100644
+--- a/hdl/hazard3_rvfi_monitor.vh
++++ b/hdl/hazard3_rvfi_monitor.vh
+@@ -54,7 +54,8 @@ always @ (posedge clk or negedge rst_n) begin
+ 		if (!x_stall) begin
+ 			// X instruction squashed by any trap, as it's in the branch
+ 			// shadow.
+-			rvfm_m_valid <= |df_cir_use && !(m_trap_enter_vld && m_trap_enter_rdy);
++			// (ZeroHazard: the predicted-branch refetch is not a retirement, as x_instr_ret.)
++			rvfm_m_valid <= |df_cir_use && !x_predbranch_refetch && !(m_trap_enter_vld && m_trap_enter_rdy);
+ 			rvfm_m_instr <= {fd_cir_raw[31:16] & {16{df_cir_use[1]}}, fd_cir_raw[15:0]};
+ 		end else if (!m_stall) begin
+ 			rvfm_m_valid <= 1'b0;
+@@ -181,9 +182,17 @@ always @ (posedge clk or negedge rst_n) begin
+ 			if (!(fd_cir_is_uop && fd_cir_uop_atomic)) begin
+ 				rvfm_xm_pc <= d_pc;
+ 			end
++			// (ZeroHazard: a correctly predicted taken branch makes no jump
++			// request; decode moves the PC to the BTB target, so report that.
++			// Only for conditional branches: if the BTB tags anything else,
++			// the monitor reports the fall-through PC and pc_fwd catches the
++			// wrong redirect. This also keeps the insn checks from having to
++			// prove deep BTB invariants.)
+ 			rvfm_xm_pc_next <=
+ 				f_jump_now        ? f_jump_target            :
+ 				rvfm_x_saw_f_jump ? rvfm_x_saw_f_jump_target :
++				x_branch_was_predicted && (d_branchcond == BCOND_ZERO || d_branchcond == BCOND_NZERO) ?
++				                    d_btb_target_addr        :
+ 				                    d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2);
+ 		end
+ 	end

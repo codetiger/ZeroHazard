@@ -1,0 +1,86 @@
+--- a/include/rv_core.h
++++ b/include/rv_core.h
+@@ -7,6 +7,28 @@
+ #include "rv_types.h"
+ #include "rv_mem.h"
+ 
++
++// ZeroHazard patch: ZH_WATCH=addr[,addr...] (hex word addresses) prints
++// "WATCH addr value" whenever a store changes one of those RAM words.
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++static inline void zh_watch(uint32_t word_addr, uint32_t value) {
++	static std::vector<uint32_t> w;
++	static bool init = false;
++	if (!init) {
++		init = true;
++		if (const char *e = getenv("ZH_WATCH")) {
++			char *buf = strdup(e);
++			for (char *t = strtok(buf, ","); t; t = strtok(NULL, ","))
++				w.push_back((uint32_t)strtoul(t, NULL, 16) & ~3u);
++			free(buf);
++		}
++	}
++	for (uint32_t a : w)
++		if (a == word_addr) printf("WATCH %08x %08x\n", word_addr, value);
++}
++
+ struct RVCore {
+ 	std::array<ux_t, 32> regs;
+ 	ux_t pc;
+@@ -85,6 +107,7 @@
+ 		} else if (addr >= ram_base && addr < ram_top) {
+ 			ram[(addr - ram_base) >> 2] &= ~(0xffu << 8 * (addr & 0x3));
+ 			ram[(addr - ram_base) >> 2] |= (uint32_t)data << 8 * (addr & 0x3);
++			zh_watch(addr & ~3u, ram[(addr - ram_base) >> 2]);
+ 			return true;
+ 		} else {
+ 			return mem.w8(addr, data);
+@@ -107,6 +130,7 @@
+ 		} else if (addr >= ram_base && addr < ram_top) {
+ 			ram[(addr - ram_base) >> 2] &= ~(0xffffu << 8 * (addr & 0x2));
+ 			ram[(addr - ram_base) >> 2] |= (uint32_t)data << 8 * (addr & 0x2);
++			zh_watch(addr & ~3u, ram[(addr - ram_base) >> 2]);
+ 			return true;
+ 		} else {
+ 			return mem.w16(addr, data);
+@@ -128,6 +152,7 @@
+ 			return false;
+ 		} else if (addr >= ram_base && addr < ram_top) {
+ 			ram[(addr - ram_base) >> 2] = data;
++			zh_watch(addr & ~3u, data);
+ 			return true;
+ 		} else {
+ 			return mem.w32(addr, data);
+--- a/rv_core.cpp
++++ b/rv_core.cpp
+@@ -139,6 +139,12 @@
+ }
+ 
+ void RVCore::step(bool trace) {
++	// ZeroHazard patch: snapshot GPRs so the trace can report every register an
++	// instruction writes (Zcmp push/pop/mvsa01/mva01s write several).
++	ux_t zh_regs_before[32];
++	if (trace) {
++		for (int i = 0; i < 32; ++i) zh_regs_before[i] = regs[i];
++	}
+ 
+ 	std::optional<ux_t> rd_wdata;
+ 	std::optional<ux_t> rd_pair_wdata;
+@@ -1047,6 +1053,15 @@
+ 		}
+ 		if (trace_csr_addr) {
+ 			printf("                   : #%03x  <- %08x :\n", *trace_csr_addr, *csr.read(*trace_csr_addr, false));
++		}
++		// ZeroHazard patch: other GPR writes (made directly during execute).
++		for (uint i = 1; i < 32; ++i) {
++			if (regs[i] != zh_regs_before[i] && !(gpr_writeback && i == regnum_rd)) {
++				printf("                   : %-3s   <- %08x :\n", friendly_reg_names[i], regs[i]);
++			}
++		}
++		if (rd_pair_wdata && regnum_rd != 0) {
++			printf("                   : %-3s   <- %08x :\n", friendly_reg_names[regnum_rd + 1], *rd_pair_wdata);
+ 		}
+ 	}
+ 

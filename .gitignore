@@ -1,0 +1,37 @@
+# Only files that can't be recreated are tracked. docs/setup.md recreates the rest.
+
+# Local working notes: plans, progress, drafts
+/local/
+
+# Generated output
+build/
+/results/
+/soc/configs/generated/
+__pycache__/
+*.pyc
+*.vcd
+*.fst
+
+# Upstream checkouts and copies of upstream files
+/third_party/
+/tools/rvcpp_zh/
+/sw/bench/dhrystone/dhrystone.c
+/sw/bench/dhrystone/dhrystone.h
+/sw/bench/dhrystone/dhrystone_main.c
+
+# Locally built tools
+/tools/src/
+/tools/riscv/
+/tools/spike/
+/tools/bin/
+/tools/chipdb/
+/tools/*.log
+
+# Local settings and OS/editor files
+/.claude/
+.env
+.env.*
+.DS_Store
+.vscode/
+.idea/
+*.swp

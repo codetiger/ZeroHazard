@@ -68,9 +68,21 @@ BAUD = 115200
 SOC_RTL = ["zh_soc.v", "zh_ram.v", "zh_io.v", "zh_uart.v", "zh_loader.v"]
 
 
-def cpu_files():
+def generated_core(config):
+    """Path of a ZeroHazard-generated hazard3_core.v (gen/zh_gen.py), or None for a Hazard3 config."""
+    if "_zh_" not in config:
+        return None
+    path = os.path.join(BUILD, "gen", config, "hazard3_core.v")
+    if not os.path.exists(path):
+        sys.exit(f"{path} missing: run gen/zh_gen.py build {config.split('_zh_')[1]}")
+    return path
+
+
+def cpu_files(config):
+    core = generated_core(config)
     with open(os.path.join(H3HDL, "hazard3.f")) as f:
-        return [os.path.join(H3HDL, l.split()[1]) for l in f if l.startswith("file ")]
+        names = [l.split()[1] for l in f if l.startswith("file ")]
+    return [core if core and n == "hazard3_core.v" else os.path.join(H3HDL, n) for n in names]
 
 
 # Debug Module + reset synchroniser used by the SoC (not part of the core).
@@ -87,7 +99,7 @@ def run(cmd, log, cwd=None):
         sys.exit(f"command failed ({' '.join(cmd[:2])}...), see {log}\n" + "".join(tail))
 
 
-def versions():
+def versions(config=None):
     def out(cmd):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -106,6 +118,7 @@ def versions():
         "hazard3_commit": h3,
         "hazard3_hdl_changed": changed,
         "hazard3_hdl_diff_sha256": hashlib.sha256(diff).hexdigest() if diff else None,
+        "generated_core_sha256": sha256(generated_core(config)) if config and generated_core(config) else None,
         "device": DEVICE,
         "timing_model": "stock" if STOCK_TIMING else "noasyncq",
         "chipdb_sha256": None if STOCK_TIMING else sha256(CHIPDB_ZH),
@@ -230,7 +243,7 @@ def synth_cmds(opts, final_opts="", seed=None, relaxed=False):
 def area_one(config, seed, relaxed):
     out = os.path.join(BUILD, "area_seeds", config, f"{'relaxed' if relaxed else 'default'}{seed}")
     os.makedirs(out, exist_ok=True)
-    files = " ".join(cpu_files() + [os.path.join(RTL, "zh_cpu_ooc.v")])
+    files = " ".join(cpu_files(config) + [os.path.join(RTL, "zh_cpu_ooc.v")])
     script = os.path.join(out, "area.ys")
     with open(script, "w") as f:
         f.write(f"{read_verilog_cmd(config)} {files}\n")
@@ -245,7 +258,7 @@ def cmd_area_seeds(args):
     jobs = [(relaxed, s) for relaxed in (False, True) for s in seeds]
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
         groups = list(ex.map(lambda j: area_one(args.config, j[1], j[0]), jobs))
-    res = {"config": args.config, "kind": "area_ooc_seeds", "versions": versions(), "seeds": seeds,
+    res = {"config": args.config, "kind": "area_ooc_seeds", "versions": versions(args.config), "seeds": seeds,
            "relaxed_delay_ps": RELAXED_DELAY_PS}
     for relaxed, name in ((False, "default"), (True, "relaxed")):
         runs = [g for (r, _), g in zip(jobs, groups) if r == relaxed]
@@ -260,7 +273,7 @@ def cmd_area_seeds(args):
 def cmd_area(args):
     out = os.path.join(BUILD, "area", args.config)
     os.makedirs(out, exist_ok=True)
-    files = " ".join(cpu_files() + [os.path.join(RTL, "zh_cpu_ooc.v")])
+    files = " ".join(cpu_files(args.config) + [os.path.join(RTL, "zh_cpu_ooc.v")])
     script = os.path.join(out, "area.ys")
     with open(script, "w") as f:
         f.write(f"{read_verilog_cmd(args.config)} {files}\n")
@@ -270,7 +283,7 @@ def cmd_area(args):
     run([YOSYS, "-q", "-l", os.path.join(out, "yosys.log"), "-s", script],
         os.path.join(out, "yosys.out"))
     res = parse_stat_json(os.path.join(out, "stat.json"))
-    res.update(config=args.config, kind="area_ooc", versions=versions())
+    res.update(config=args.config, kind="area_ooc", versions=versions(args.config))
     save(res, args.config, "area.json")
     g = res["groups"]
     print(f"{args.config}: LUT={g['LUT']} ALU={g['ALU']} LUTRAM={g['LUTRAM']} "
@@ -310,7 +323,7 @@ def synth_soc(config, out, pll_mhz, netlist_seed=None):
     os.makedirs(out, exist_ok=True)
     f_sys = gen_pll(pll_mhz, os.path.join(out, "zh_pll.v"))
     cpb = round(f_sys * 1e6 / BAUD)
-    files = [os.path.join(RTL, f) for f in SOC_RTL] + cpu_files() + DBG_FILES + [
+    files = [os.path.join(RTL, f) for f in SOC_RTL] + cpu_files(config) + DBG_FILES + [
         os.path.join(BOARD, "zh_top_tn20k.v"), os.path.join(out, "zh_pll.v")]
     script = os.path.join(out, "synth.ys")
     with open(script, "w") as f:
@@ -394,7 +407,7 @@ def cmd_pnr(args):
     fm = [sys_clock_fmax(r) for r in runs]
     good = [x for x in fm if x]
     res = {
-        "config": args.config, "kind": "pnr_soc", "versions": versions(),
+        "config": args.config, "kind": "pnr_soc", "versions": versions(args.config),
         "netlist_seeds": args.netlist_seeds, "constraint_mhz": args.freq, "pll_mhz": f_sys, "seeds": seeds, "runs": runs,
         "fmax_mhz": fm,
         "fmax_median": statistics.median(good) if good else None,
@@ -435,7 +448,7 @@ def cmd_bitstream(args):
             "ram_mode": "dpb_rbw" if RAM_DPB_RBW else "inferred_wt",
             "qualified": None, "pll_mhz": f_sys, "clks_per_bit": cpb, "baud": BAUD,
             "seed": best["seed"], "fmax_mhz": sys_clock_fmax(best),
-            "bitstream": best["bitstream"], "versions": versions()}
+            "bitstream": best["bitstream"], "versions": versions(args.config)}
     with open(os.path.join(out, "bitstream.json"), "w") as f:
         json.dump(info, f, indent=1)
     print(json.dumps(info, indent=1))

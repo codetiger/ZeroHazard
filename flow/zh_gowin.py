@@ -83,7 +83,7 @@ def main():
         # The PLL output clock is derived automatically by Gowin's timing analyser from the
         # rPLL parameters. If it isn't, add create_generated_clock here on u/pll/pll/CLKOUT.
 
-    files = ([defs] + [os.path.join(zh_flow.RTL, x) for x in zh_flow.SOC_RTL] + zh_flow.cpu_files()
+    files = ([defs] + [os.path.join(zh_flow.RTL, x) for x in zh_flow.SOC_RTL] + zh_flow.cpu_files(a.config)
              + zh_flow.DBG_FILES + [os.path.join(zh_flow.BOARD, "zh_top_tn20k.v"),
                                     os.path.join(out, "zh_pll.v"), top])
     tcl = os.path.join(out, "build.tcl")

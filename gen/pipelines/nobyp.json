@@ -1,0 +1,13 @@
+{
+  "description": "No bypass paths: every read-after-write dependency stalls",
+  "base": "min",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "bypass": {
+    "rs1": [],
+    "rs2": [],
+    "store_data": []
+  }
+}

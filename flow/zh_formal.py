@@ -41,6 +41,7 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
+import zh_flow  # noqa: E402  (generated_core)
 import zh_swtests  # noqa: E402  (config_params)
 
 H3 = os.path.join(ROOT, "third_party", "Hazard3")
@@ -236,6 +237,17 @@ def patch_monitor(path):
 		}};"""))
 
 
+def patch_monitor_rs2(path):
+    """For generated cores (gen/zh_gen.py). When the instruction in W wrote the rs2 of the one in M,
+    the monitor reports M's store data as its rs2 value. That is mw_result only because stock
+    Hazard3 always forwards store data; without that path it is M's own result. Report mw_result,
+    the same value on stock. Observation logic only."""
+    txt = open(path).read()
+    old = "xm_rs2 == mw_rd && |xm_rs2 ? m_wdata : rvfm_xm_rdata2"
+    assert txt.count(old) == 1, "hazard3_rvfi_monitor.vh changed: review patch_monitor_rs2()"
+    open(path, "w").write(txt.replace(old, old.replace("m_wdata", "mw_result")))
+
+
 def ensure_isa_list(d, isa):
     """riscv-formal takes the instruction list from insns/isa_<isa>.txt, which exists only for
     some extension combinations; write a missing one as the union of its parts."""
@@ -274,6 +286,10 @@ def setup(cfg, depth=None):
     else:
         patch_monitor(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         make_wrapper(cfg, os.path.join(core, "hdl", "hazard3_rvfi_wrapper.v"))
+        gen = zh_flow.generated_core(cfg)
+        if gen:
+            shutil.copy(gen, os.path.join(core, "hdl", "hazard3_core.v"))
+            patch_monitor_rs2(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         gs = groups(cfg)
         for g, txt in gs.items():
             open(os.path.join(core, g + ".cfg"), "w").write(cap_depth(txt, depth) if depth else txt)

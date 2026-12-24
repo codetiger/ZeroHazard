@@ -5,6 +5,8 @@ Subcommands:
   area  CONFIG                 out-of-context core synthesis -> LUT/FF counts
   pnr   CONFIG [--seeds N]     SoC synth + nextpnr over N seeds -> Fmax median
   bitstream CONFIG --mhz F     SoC at PLL frequency F -> .fs bitstream
+  area-seeds CONFIG [--seeds N]  core area over N shuffled netlists, default and relaxed mapping
+  pnr CONFIG --netlist-seeds   as pnr, but every seed also gets its own shuffled netlist
   chipdb                       build the corrected-timing GW2A-18C chip database (see below)
 
 Timing model: nextpnr's Gowin chip database gives every async CLEAR/PRESET pin a
@@ -14,6 +16,13 @@ every critical path nextpnr reported for the SoC went through them, which put th
 Fmax 20-35% low. pnr and bitstream therefore use a chip database rebuilt from the same
 nextpnr commit and Apicula with only those arcs removed (flow/nextpnr_patch/; the CLEAR/
 PRESET recovery and removal checks stay). --stock-timing uses the shipped database.
+
+Netlist seeds: abc9's result depends on the order of its input netlist, so one synthesis
+run can be 10% or more off the typical area for the same logic. A netlist seed gives all
+wires and cells random names and re-sorts them just before LUT mapping; the logic is the same.
+Compare designs by medians over seeds. The relaxed mapping (no delay pressure) varies far
+less, so it is the check for "same logic?"; it is much slower on the FPGA, so it is
+never a reported area.
 
 Every result JSON records the tool versions, the Hazard3 commit and the seeds.
 Uses the open flow (Yosys synth_gowin + nextpnr-himbaechel + Apicula).
@@ -199,6 +208,55 @@ def parse_stat_json(path):
     return {"groups": groups, "cells": cells, "other": other}
 
 
+RELAXED_DELAY_PS = 100000
+
+
+def synth_cmds(opts, final_opts="", seed=None, relaxed=False):
+    """synth_gowin, optionally with the netlist shuffled (seed >= 1) before LUT mapping."""
+    sy = f"synth_gowin {opts}"
+    if seed is None:
+        return f"{sy} {final_opts}\n"
+    delay = f" -D {RELAXED_DELAY_PS}" if relaxed else ""
+    # The map_luts step of synth_gowin, written out so that abc9 can take a delay target.
+    return (f"{sy} -run begin:map_luts\n"
+            f"rename -scramble-name -seed {seed}\n"
+            "sort\n"
+            "read_verilog -icells -lib -specify +/abc9_model.v\n"
+            f"abc9 -maxlut 8 -W 500{delay}\n"
+            "clean\n"
+            f"{sy} {final_opts} -run map_cells:\n")
+
+
+def area_one(config, seed, relaxed):
+    out = os.path.join(BUILD, "area_seeds", config, f"{'relaxed' if relaxed else 'default'}{seed}")
+    os.makedirs(out, exist_ok=True)
+    files = " ".join(cpu_files() + [os.path.join(RTL, "zh_cpu_ooc.v")])
+    script = os.path.join(out, "area.ys")
+    with open(script, "w") as f:
+        f.write(f"{read_verilog_cmd(config)} {files}\n")
+        f.write(synth_cmds("-family gw2a -top zh_cpu_ooc -noiopads", seed=seed, relaxed=relaxed))
+        f.write(f"tee -q -o {out}/stat.json stat -json\n")
+    run([YOSYS, "-q", "-l", os.path.join(out, "yosys.log"), "-s", script], os.path.join(out, "yosys.out"))
+    return parse_stat_json(os.path.join(out, "stat.json"))["groups"]
+
+
+def cmd_area_seeds(args):
+    seeds = list(range(1, args.seeds + 1))
+    jobs = [(relaxed, s) for relaxed in (False, True) for s in seeds]
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        groups = list(ex.map(lambda j: area_one(args.config, j[1], j[0]), jobs))
+    res = {"config": args.config, "kind": "area_ooc_seeds", "versions": versions(), "seeds": seeds,
+           "relaxed_delay_ps": RELAXED_DELAY_PS}
+    for relaxed, name in ((False, "default"), (True, "relaxed")):
+        runs = [g for (r, _), g in zip(jobs, groups) if r == relaxed]
+        v = [g["LUT_EQ_PLUS_FF"] for g in runs]
+        res[name] = {"runs": runs, "median": statistics.median(v), "min": min(v), "max": max(v),
+                     "stdev": statistics.stdev(v) if len(v) > 1 else 0.0}
+        print(f"{args.config} {name}: LUT_EQ+FF median {res[name]['median']:.0f} "
+              f"(min {min(v)}, max {max(v)}, sd {res[name]['stdev']:.0f}, n={len(v)})")
+    save(res, args.config, "area_seeds.json")
+
+
 def cmd_area(args):
     out = os.path.join(BUILD, "area", args.config)
     os.makedirs(out, exist_ok=True)
@@ -248,7 +306,7 @@ REGFILE_BSRAM = False
 RAM_NEGEDGE = False
 
 
-def synth_soc(config, out, pll_mhz):
+def synth_soc(config, out, pll_mhz, netlist_seed=None):
     os.makedirs(out, exist_ok=True)
     f_sys = gen_pll(pll_mhz, os.path.join(out, "zh_pll.v"))
     cpb = round(f_sys * 1e6 / BAUD)
@@ -262,7 +320,7 @@ def synth_soc(config, out, pll_mhz):
         if REGFILE_BSRAM:
             f.write("hierarchy -top zh_top_tn20k\nproc\n")
             f.write('setattr -set ram_style "block" *regfile_1w2r*/m:*\n')
-        f.write(f"synth_gowin -family gw2a -top zh_top_tn20k -json {out}/soc.json\n")
+        f.write(synth_cmds("-family gw2a -top zh_top_tn20k", f"-json {out}/soc.json", seed=netlist_seed))
         f.write(f"tee -q -o {out}/stat.txt stat\n")
     run([YOSYS, "-q", "-l", os.path.join(out, "yosys.log"), "-s", script],
         os.path.join(out, "yosys.out"))
@@ -317,15 +375,27 @@ def set_timing(args):
 def cmd_pnr(args):
     sfx = set_timing(args)
     out = os.path.join(BUILD, "pnr", args.config + sfx)
-    f_sys, cpb = synth_soc(args.config, out, args.pll_mhz)
     seeds = list(range(1, args.seeds + 1))
-    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        runs = list(ex.map(lambda s: pnr_one(out, s, args.freq), seeds))
+    if args.netlist_seeds:
+        sfx += "_seeds"
+        out = os.path.join(BUILD, "pnr", args.config + sfx)
+
+        def one(s):
+            d = os.path.join(out, f"net{s}")
+            f, _ = synth_soc(args.config, d, args.pll_mhz, netlist_seed=s)
+            return f, pnr_one(d, s, args.freq)
+        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            pairs = list(ex.map(one, seeds))
+        f_sys, runs = pairs[0][0], [r for _, r in pairs]
+    else:
+        f_sys, cpb = synth_soc(args.config, out, args.pll_mhz)
+        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            runs = list(ex.map(lambda s: pnr_one(out, s, args.freq), seeds))
     fm = [sys_clock_fmax(r) for r in runs]
     good = [x for x in fm if x]
     res = {
         "config": args.config, "kind": "pnr_soc", "versions": versions(),
-        "constraint_mhz": args.freq, "pll_mhz": f_sys, "seeds": seeds, "runs": runs,
+        "netlist_seeds": args.netlist_seeds, "constraint_mhz": args.freq, "pll_mhz": f_sys, "seeds": seeds, "runs": runs,
         "fmax_mhz": fm,
         "fmax_median": statistics.median(good) if good else None,
         "fmax_min": min(good) if good else None,
@@ -382,11 +452,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("area"); a.add_argument("config"); a.set_defaults(fn=cmd_area)
+    q = sub.add_parser("area-seeds"); q.add_argument("config")
+    q.add_argument("--seeds", type=int, default=10)
+    q.add_argument("--jobs", type=int, default=os.cpu_count())
+    q.set_defaults(fn=cmd_area_seeds)
     p = sub.add_parser("pnr"); p.add_argument("config")
     p.add_argument("--seeds", type=int, default=10)
     p.add_argument("--freq", type=float, default=100.0, help="nextpnr target (MHz)")
     p.add_argument("--pll-mhz", type=float, default=50.0)
     p.add_argument("--jobs", type=int, default=os.cpu_count())
+    p.add_argument("--netlist-seeds", action="store_true", help="give every seed its own shuffled netlist")
     p.set_defaults(fn=cmd_pnr)
     b = sub.add_parser("bitstream"); b.add_argument("config")
     b.add_argument("--mhz", type=float, required=True)

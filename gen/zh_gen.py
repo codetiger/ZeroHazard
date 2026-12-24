@@ -8,6 +8,7 @@
 NAME is a file in gen/pipelines/ without .json. A generated core is a config of its own,
 <base>_zh_<NAME>, so every flow script takes it like a Hazard3 config:
   build/gen/<config>/hazard3_core.v           replaces hazard3_core.v (same ports and parameters)
+  build/gen/<config>/hazard3_rvfi_monitor.vh  only with jumps from M: matching RVFI monitor
   soc/configs/generated/cfg_<config>.vh       CPU parameters
 Hazard3's other modules are used unchanged.
 
@@ -15,7 +16,7 @@ Pipeline description (JSON):
   base            feature set; only "min" so far
   stages          stage names; only ["F", "X", "M"] so far
   decode          stage that holds hazard3_decode.v; only "X" so far
-  branch_resolve  stage that resolves branches; only "X" so far
+  branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
   fast_branchcmp  true: separate branch comparator; false: compare in the ALU
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
@@ -33,6 +34,17 @@ A load, store or jump in X may already have its request on the bus, waiting for 
 the producer moves on to W; a new stall would then withdraw the request, which AHB forbids, or
 hold X while the bus accepts it, so the transfer is issued twice. So an operand that can come from M (directly, or later as store data) also needs its path from W.
 flow/zh_bus.py checks this. The SoC's RAM has no wait states, so no test program shows it.
+
+Branches: the condition and the target are always computed in X. With branch_resolve = "X" (stock)
+they drive the fetch address in the same cycle. With "M" they are registered and the jump goes out
+from M, which takes the operand -> compare -> fetch address path out of the critical path and costs
+a cycle for every taken branch or jump. While a jump is in M:
+- the instruction behind it, in X, is on the wrong path: it makes no bus request, fence or CSR
+  access, isn't counted and becomes a bubble, as if M were taking a trap;
+- interrupts and halts wait, because X's PC, their return address, is wrong until the jump is out;
+- M (and so X) stalls until the frontend takes the jump.
+Decode sees such a jump as a trap (x_jump_not_except = 0): the jump has left X, so there is no
+stalled instruction for it to keep.
 
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
@@ -72,9 +84,11 @@ def load(name):
     keys = set(p) - {"description"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    for key, ok in (("base", "min"), ("stages", ["F", "X", "M"]), ("decode", "X"), ("branch_resolve", "X")):
+    for key, ok in (("base", "min"), ("stages", ["F", "X", "M"]), ("decode", "X")):
         if p[key] != ok:
             sys.exit(f"{name}: {key} = {p[key]!r} is not supported yet (only {ok!r})")
+    if p["branch_resolve"] not in ("X", "M"):
+        sys.exit(f"{name}: branch_resolve must be X or M")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -144,13 +158,64 @@ def store_data(p):
     return "\tm_wdata = xm_result;"
 
 
+def branch(p):
+    """Slot values for the stage that sends jumps to the frontend."""
+    if p["branch_resolve"] == "X":
+        return dict(JUMP_REGS="", X_JUMP_STALL="x_jump_req && !f_jump_rdy", OR_M_JUMP="", AND_NOT_M_JUMP="",
+                    M_JUMP_STALL="", JUMP="""\
+assign f_jump_req = x_jump_req || m_trap_enter_vld;
+assign f_jump_target = m_trap_enter_vld	? m_trap_addr : x_jump_target;
+assign f_jump_priv = m_trap_enter_vld ? m_mmode_trap_entry : x_mmode_execution;
+assign x_jump_not_except = !m_trap_enter_vld;
+""")
+    return dict(
+        JUMP_REGS="// Jump or taken branch in M, on its way to the frontend\n"
+                  "reg                  xm_jump_vld;\nreg  [W_ADDR-1:0]    xm_jump_target;\n",
+        X_JUMP_STALL="1'b0", OR_M_JUMP=" || xm_jump_vld", AND_NOT_M_JUMP=" && !xm_jump_vld",
+        M_JUMP_STALL="	(xm_jump_vld && !f_jump_rdy) ||\n", JUMP="""\
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n) begin
+		xm_jump_vld <= 1'b0;
+		xm_jump_target <= {W_ADDR{1'b0}};
+	end else if (!m_stall) begin
+		xm_jump_vld <= x_jump_req && !(x_stall || d_starved || m_trap_enter_soon || xm_jump_vld);
+		xm_jump_target <= x_jump_target;
+	end
+end
+
+// A jump in M excludes a trap: it raised no exception itself and it holds off interrupts.
+assign f_jump_req = xm_jump_vld || m_trap_enter_vld;
+assign f_jump_target = m_trap_enter_vld ? m_trap_addr : xm_jump_target;
+assign f_jump_priv = m_trap_enter_vld ? m_mmode_trap_entry : x_mmode_execution;
+assign x_jump_not_except = 1'b0;
+""")
+
+
+def monitor_text():
+    """Hazard3's RVFI monitor for a core whose jumps leave from M. Stock's version takes an
+    instruction's next PC from the jump request made while it is in X; here that request belongs to
+    the instruction ahead. Observation logic only."""
+    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_rvfi_monitor.vh")) as f:
+        txt = f.read()
+    for old, new in (
+            # The instruction behind a jump is squashed:
+            ("!x_predbranch_refetch && !(m_trap_enter_vld", "!x_predbranch_refetch && !xm_jump_vld && !(m_trap_enter_vld"),
+            # No jump is issued by an instruction that is still in X:
+            ("end else if (f_jump_now && !(m_trap_enter_vld", "end else if (1'b0 && !(m_trap_enter_vld"),
+            ("f_jump_now        ? f_jump_target            :", "x_jump_req        ? x_jump_target            :")):
+        assert txt.count(old) == 1, "hazard3_rvfi_monitor.vh changed: review monitor_text()"
+        txt = txt.replace(old, new)
+    return txt
+
+
 def core_text(p):
     with open(os.path.join(HERE, f"core_{p['base']}.v.in")) as f:
         txt = f.read()
-    for slot, val in (("NAME", p["name"]), ("RAW_STALL", raw_stall(p)), ("BYPASS", bypass(p)),
-                      ("STORE_DATA", store_data(p))):
-        if txt.count(f"@{slot}@") != 1:
-            sys.exit(f"template: expected one @{slot}@")
+    slots = dict(NAME=p["name"], RAW_STALL=raw_stall(p), BYPASS=bypass(p), STORE_DATA=store_data(p), **branch(p))
+    for slot, val in slots.items():
+        n = txt.count(f"@{slot}@")
+        if n != 1 and not (slot == "OR_M_JUMP" and n > 1):
+            sys.exit(f"template: {n} of @{slot}@")
         txt = txt.replace(f"@{slot}@", val)
     return txt
 
@@ -174,6 +239,11 @@ def build(name):
           gen_configs.emit(p["config"], params))
     txt = core_text(p)
     write(core_path(p["config"]), txt)
+    monitor = os.path.join(os.path.dirname(core_path(p["config"])), "hazard3_rvfi_monitor.vh")
+    if p["branch_resolve"] == "M":
+        write(monitor, monitor_text())
+    elif os.path.exists(monitor):
+        os.remove(monitor)
     print(f"{p['config']}: {core_path(p['config'])} (sha256 {hashlib.sha256(txt.encode()).hexdigest()[:12]})")
     return p
 
@@ -207,6 +277,8 @@ def equiv(name):
     on each core on its own (from reset, by induction), then assumes it in the comparison."""
     import zh_flow
     p = build(name)
+    if p["branch_resolve"] != "X":
+        sys.exit(f"{name}: not cycle-equivalent to Hazard3 by design (branch_resolve = M)")
     stock = f"{p['base']}_rb0_fbc{int(p['fast_branchcmp'])}"
     out = os.path.join(ROOT, "build", "gen", p["config"], "equiv")
     write(os.path.join(out, "hazard3_formal_regression.vh"), INVARIANT)

@@ -397,7 +397,7 @@ reg                  xm_no_pc_increment;
 reg                  xm_sleep_wfi;
 reg                  xm_sleep_block;
 reg                  xm_delay_irq_entry_on_ls_stagex;
-
+@JUMP_REGS@
 // ----------------------------------------------------------------------------
 // Stall logic
 
@@ -419,7 +419,7 @@ assign x_stall =
 	x_stall_on_raw ||
 	x_stall_on_fence ||
 	bus_aph_req_d && !bus_aph_ready_d ||
-	x_jump_req && !f_jump_rdy;
+	@X_JUMP_STALL@;
 
 wire m_sleep_stall_release;
 
@@ -526,7 +526,7 @@ always @ (*) begin
 	bus_aph_req_d = x_memop_vld && !(
 		x_stall_on_raw ||
 		x_unaligned_addr ||
-		m_trap_enter_soon ||
+		m_trap_enter_soon@OR_M_JUMP@ ||
 		((xm_sleep_wfi || xm_sleep_block) && !m_sleep_stall_release)
 	);
 end
@@ -539,7 +539,7 @@ assign x_stall_on_fence =
 
 wire x_fence_mask =
 	m_dphase_in_flight ||
-	m_trap_enter_soon ||
+	m_trap_enter_soon@OR_M_JUMP@ ||
 	((xm_sleep_wfi || xm_sleep_block) && !m_sleep_stall_release);
 
 assign fence_i_vld = d_fence_i && !x_fence_mask && f_frontend_pwrdown_ok;
@@ -647,18 +647,18 @@ wire x_except_counts_as_retire =
 	x_except == EXCEPT_ECALL_M ||
 	x_except == EXCEPT_ECALL_U;
 
-assign x_instr_ret = |df_cir_use && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
+assign x_instr_ret = |df_cir_use@AND_NOT_M_JUMP@ && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
 
 assign m_dphase_in_flight = xm_memop != MEMOP_NONE;
 
 // Need to delay IRQ entry on sleep exit because, for deep sleep states, we
 // can't access the bus until the power handshake has completed.
-wire m_delay_irq_entry = xm_delay_irq_entry_on_ls_stagex ||
+wire m_delay_irq_entry = xm_delay_irq_entry_on_ls_stagex@OR_M_JUMP@ ||
 	((xm_sleep_wfi || xm_sleep_block) && !m_sleep_stall_release);
 
 // Inhibit CSR read/write side effects; note most stage-X exception sources
 // are excluded as these only apply to CSR instructions.
-wire m_csr_access_mask_early = m_trap_enter_soon;
+wire m_csr_access_mask_early = m_trap_enter_soon@OR_M_JUMP@;
 wire m_csr_access_mask = m_csr_access_mask_early || x_stall;
 
 wire m_pwr_allow_clkgate;
@@ -759,7 +759,7 @@ hazard3_csr #(
 
 assign xm_rd_nxt = REGADDR_MASK & (
 	m_stall                                   ? xm_rd :
-	x_stall || d_starved || m_trap_enter_soon ? 5'h0  : d_rd
+	x_stall || d_starved || m_trap_enter_soon@OR_M_JUMP@ ? 5'h0  : d_rd
 );
 
 always @ (posedge clk or negedge rst_n) begin
@@ -792,7 +792,7 @@ always @ (posedge clk or negedge rst_n) begin
 			// Note the d_starved term is required because it is possible
 			// (e.g. PMP X permission fail) to except when the frontend is
 			// starved, and we get a bad mepc if we let this jump ahead:
-			if (x_stall || d_starved || m_trap_enter_soon) begin
+			if (x_stall || d_starved || m_trap_enter_soon@OR_M_JUMP@) begin
 				// Insert bubble
 				xm_rd               <= {W_REGADDR{1'b0}};
 				xm_memop            <= MEMOP_NONE;
@@ -830,11 +830,7 @@ reg [W_DATA-1:0] m_rdata_pick_sext;
 reg [W_DATA-1:0] m_wdata;
 reg [W_DATA-1:0] m_result;
 
-assign f_jump_req = x_jump_req || m_trap_enter_vld;
-assign f_jump_target = m_trap_enter_vld	? m_trap_addr : x_jump_target;
-assign f_jump_priv = m_trap_enter_vld ? m_mmode_trap_entry : x_mmode_execution;
-assign x_jump_not_except = !m_trap_enter_vld;
-
+@JUMP@
 // Stalls and sleep control
 
 // EXCEPT_NONE clause is needed in the following sequence:
@@ -845,7 +841,7 @@ wire m_bus_stall = m_dphase_in_flight && !bus_dph_ready_d && xm_except == EXCEPT
 
 assign m_stall = m_bus_stall ||
 	(m_trap_enter_vld && !m_trap_enter_rdy && !m_trap_is_irq) ||
-	((xm_sleep_wfi || xm_sleep_block) && !m_sleep_stall_release);
+@M_JUMP_STALL@	((xm_sleep_wfi || xm_sleep_block) && !m_sleep_stall_release);
 
 // Exception is taken against the instruction currently in M, so walk the PC
 // back. IRQ is taken "in between" the instruction in M and the instruction

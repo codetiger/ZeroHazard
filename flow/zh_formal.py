@@ -284,9 +284,12 @@ def setup(cfg, depth=None):
     if cfg == "upstream":
         grps = ["checks", "checks_zcmp", "checks_zilsd", "checks_rv32ib", "checks_rv32izbk"]
     else:
+        gen = zh_flow.generated_core(cfg)
+        gen_monitor = gen and os.path.join(os.path.dirname(gen), "hazard3_rvfi_monitor.vh")
+        if gen_monitor and os.path.exists(gen_monitor):
+            shutil.copy(gen_monitor, os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         patch_monitor(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         make_wrapper(cfg, os.path.join(core, "hdl", "hazard3_rvfi_wrapper.v"))
-        gen = zh_flow.generated_core(cfg)
         if gen:
             shutil.copy(gen, os.path.join(core, "hdl", "hazard3_core.v"))
             patch_monitor_rs2(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))

@@ -19,6 +19,8 @@ CPU_FILES   ?= $(shell sed -n 's/^file //p' $(H3)/hazard3.f | sed 's|^|$(H3)/|')
 # ZeroHazard-generated cores (config <base>_zh_<name>, see gen/zh_gen.py) replace hazard3_core.v.
 ifneq ($(findstring _zh_,$(CONFIG)),)
 override CPU_FILES := $(ROOT)/build/gen/$(CONFIG)/hazard3_core.v $(filter-out $(H3)/hazard3_core.v,$(CPU_FILES))
+# First on the include path: a generated core can have its own RVFI monitor.
+GEN_INC     := -I$(ROOT)/build/gen/$(CONFIG)
 endif
 DBG_FILES   := $(H3)/debug/dm/hazard3_dm.v $(H3)/debug/cdc/hazard3_reset_sync.v
 # Default baud divisor builds go in build/<CONFIG>; others get a suffix.
@@ -39,7 +41,7 @@ VFLAGS := --cc --exe --build -j 0 -O3 --top-module zh_soc \
 	-Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN \
 	-DZH_SIM -DZH_CONFIG=\"cfg_$(CONFIG).vh\" \
 	-GCLKS_PER_BIT=$(CLKS_PER_BIT) -GRAM_AW=$(RAM_AW) \
-	-I$(H3) -I$(CFGDIR) -I$(ROOT)/soc/configs/ref -I$(ROOT)/third_party/Hazard3/test/sim/tb_common/hdl \
+	$(GEN_INC) -I$(H3) -I$(CFGDIR) -I$(ROOT)/soc/configs/ref -I$(ROOT)/third_party/Hazard3/test/sim/tb_common/hdl \
 	--x-initial unique --x-assign unique \
 	-CFLAGS "-O2 -std=c++17 -DCLKS_PER_BIT=$(CLKS_PER_BIT)"
 ifeq ($(TRACE),1)

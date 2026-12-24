@@ -1,0 +1,13 @@
+{
+  "description": "Stock bypassing, jumps sent from M; branches compared in the ALU",
+  "base": "min",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "M",
+  "fast_branchcmp": false,
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

@@ -1,0 +1,49 @@
+# ZeroHazard
+
+ZeroHazard aims to tune the pipeline of [Hazard3](https://github.com/Wren6991/Hazard3), a 3-stage RISC-V core. A search tool will pick the stage cuts, the forwarding paths and the stage that resolves branches, then generate a drop-in replacement for Hazard3's pipeline control logic. The target is more CoreMark/s per LUT and flip-flop on the Sipeed Tang Nano 20K (Gowin GW2AR-18).
+
+**Status:** the baseline works. You can build stock Hazard3 into the test SoC, run it on the board and verify it. The generator and the search do not exist yet.
+
+## Baseline
+
+I measured stock Hazard3 using GCC 16.1.0 at `-O2`. The `full` build includes two bug fixes from `flow/hazard3_patch/`; the bugs do not affect `min` or `mcu`. At these clocks, the benchmark results and cycle counts on the board match simulation.
+
+| Config | ISA | CoreMark/MHz | Board clock |
+|---|---|---|---|
+| `min` | RV32I | 1.13 | 54.0 MHz |
+| `mcu` | RV32IMC | 1.51 | 43.9 MHz |
+| `full` | RP2350 feature set | 3.34 | 27.0 MHz |
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `soc/` | Test SoC, core configs, Verilator harness and board files |
+| `sw/` | Test programs and the 117-program benchmark set |
+| `flow/` | Scripts for synthesis, simulation, board runs and verification, plus patches to upstream code |
+| `tools/` | RISC-V GCC build script and Gowin EDA notes |
+| `docs/` | Setup steps and the block RAM fault write-up |
+
+## Getting started
+
+Follow [docs/setup.md](docs/setup.md) to fetch the upstream sources and build the tools. Then build a bitstream and run a program:
+
+```sh
+python3 flow/zh_flow.py bitstream full_rb0_fbc1 --mhz 27
+python3 flow/zh_board.py program <bitstream>.fs
+make -C sw/hello
+python3 flow/zh_board.py run sw/hello/build/rv32i_zicsr_zifencei/hello.bin
+```
+
+These scripts verify a config:
+
+| Script | Check |
+|---|---|
+| `flow/zh_swtests.py` | Hazard3's software tests |
+| `flow/zh_archtest.py` | riscv-arch-test against Spike |
+| `flow/zh_formal.py` | riscv-formal |
+| `flow/zh_lockstep.py` | Benchmarks in lockstep with Spike |
+
+## GW2A block RAM fault
+
+On my board, a write to a GW2A dual-port block RAM can corrupt the address that port last read. The test SoC avoids it with read-before-write mode. If you use dual-port RAM on this FPGA, read [docs/bsram_fault.md](docs/bsram_fault.md) for the reproducer and data.

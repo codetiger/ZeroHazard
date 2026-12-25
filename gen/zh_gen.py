@@ -18,7 +18,8 @@ Pipeline description (JSON):
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
   fast_branchcmp  true: separate branch comparator; false: compare in the ALU
-  early_jump      "none" or "static": D sends some jumps itself (below); needs stage D; default "none"
+  early_jump      "none", "static" or "static_ret": D sends some jumps itself (below); needs stage D;
+                  default "none"
   operand_hold    "reread" or "hold": how X's operands survive a stall (below); default "reread"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
@@ -68,6 +69,11 @@ is then finished except for its link value. A guessed branch goes to X with its 
 and its offset set to 4, so if the guess was wrong X jumps back to the next instruction. D doesn't
 jump while X holds a branch or jump: the fetch address mux then only needs X's branch type, not the late
 result of its comparison. X handles such an instruction as if there were no early jump.
+
+early_jump "static_ret": also returns, that is JALR to exactly x1. D keeps its own copy of x1, written
+together with the register file. It is x1's true value unless X or M holds an instruction that writes
+x1, and then D leaves the return to X. So this is not a guess, and X has nothing to check. Reset does
+not clear x1, so D also leaves returns to X until x1 is first written.
 
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
@@ -122,8 +128,8 @@ def load(name):
         sys.exit(f"{name}: branch_resolve must be X or M")
     if p["branch_resolve"] == "M" and "D" in p["stages"]:
         sys.exit(f"{name}: branch_resolve = M is not supported with stage D")
-    if p["early_jump"] not in ("none", "static") or p["early_jump"] == "static" and "D" not in p["stages"]:
-        sys.exit(f"{name}: early_jump must be none, or static with a stage D")
+    if p["early_jump"] not in ("none", "static", "static_ret") or p["early_jump"] != "none" and "D" not in p["stages"]:
+        sys.exit(f"{name}: early_jump must be none, or static or static_ret with a stage D")
     if p["operand_hold"] not in ("reread", "hold"):
         sys.exit(f"{name}: operand_hold must be reread or hold")
     if set(p["bypass"]) != set(OPERANDS):
@@ -333,9 +339,31 @@ wire [W_ADDR-1:0] d_addr_offs_x = d_jumped ? 32'd4 : d_addr_offs;
 """
 
 
+# static_ret: (old, new) in EARLY_JUMP, and the x1 copy, placed after M's writeback.
+EARLY_RET = (
+    ("reg  d_jump_done;", """\
+reg  [W_ADDR-1:0] d_ra; // copy of x1, for returns
+wire d_is_ret    = fd_cir[6:2] == 5'b11001 && fd_cir[31:12] == {12'h000, 5'd1, 3'h0} &&
+	dx_rd != 5'd1 && xm_rd != 5'd1;
+reg  d_jump_done;"""),
+    ("(d_is_jal || d_is_backbr) && !(d_is_jal ? fd_cir[21] : fd_cir[8])",
+     "(d_is_jal && !fd_cir[21] || d_is_backbr && !fd_cir[8] || d_is_ret && !d_ra[1])"),
+    ("wire [W_ADDR-1:0] d_jump_target = d_pc + {", "wire [W_ADDR-1:0] d_jump_target = fd_cir[6:2] == 5'b11001 ? {d_ra[W_ADDR-1:1], 1'b0} : d_pc + {"))
+RA_COPY = """\
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n)
+		d_ra <= {{W_ADDR-2{1'b0}}, 2'b10}; // x1 isn't reset: bit 1 leaves returns to X until x1 is written
+	else if (m_reg_wen && xm_rd == 5'd1)
+		d_ra <= m_result;
+end
+
+"""
+
+
 def four_stage(p, txt):
     """Three-stage core -> F, D, X, M (see the module doc)."""
-    early = p["early_jump"] == "static"
+    early = p["early_jump"] != "none"
+    early_jump = EARLY_JUMP
     what = "core template changed: review four_stage()"
     mark = "// Pipe Stage X (Execution Logic)\n"
     head, x = replace_once(txt, mark, "\0", what).split("\0")
@@ -357,6 +385,12 @@ def four_stage(p, txt):
         x = replace_once(x, "m_trap_addr : x_jump_target;", "m_trap_addr : x_has_jump ? x_jump_target : d_jump_target;", what)
     x = replace_once(x, "assign x_jump_not_except = !m_trap_enter_vld;", "assign x_jump_not_except = " +
                      ("!m_trap_enter_vld && !x_has_jump;" if early else "1'b0;"), what)
+    if p["early_jump"] == "static_ret":
+        for old, new in EARLY_RET:
+            early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
+        x = replace_once(x, "`ifdef RISCV_FORMAL\n", RA_COPY + "`ifdef RISCV_FORMAL\n", what)
+        x = replace_once(x, "reg  [W_REGADDR-1:0] xm_rd;\n", "", what)
+        early_jump = "reg  [W_REGADDR-1:0] xm_rd;\n" + early_jump
     head = replace_once(head, ".x_stall                 (x_stall),", ".x_stall                 (x_hold),", what)
     head = replace_once(head, "wire x_stall;\n", "wire x_stall;\nwire x_hold; // X holds an instruction and can't take D's\n", what)
 
@@ -392,7 +426,7 @@ always @ (posedge clk or negedge rst_n) begin
 		x_jump_done <= (x_jump_done || x_jump_req && f_jump_rdy) && x_stall && !x_flush;
 end
 
-{"wire d_jump_req;" + chr(10) + EARLY_JUMP if early else ""}always @ (posedge clk or negedge rst_n) begin
+{"wire d_jump_req;" + chr(10) + early_jump if early else ""}always @ (posedge clk or negedge rst_n) begin
 	if (!rst_n) begin
 		dx_vld <= 1'b0;
 {"".join(f"{chr(9)*2}{dx(n)} <= {b};{chr(10)}" for n, b in ctrl.items())}	end else if (x_flush || !x_hold) begin
@@ -429,7 +463,7 @@ def monitor_text(p):
         txt = f.read()
     what = "hazard3_rvfi_monitor.vh changed: review monitor_text()"
     if "D" in p["stages"]:
-        early = p["early_jump"] == "static"
+        early = p["early_jump"] != "none"
         for old, new in (
                 ("wire rvfm_x_valid = fd_cir_vld >= 2 || (fd_cir_vld >= 1 && fd_cir_raw[1:0] != 2'b11);",
                  "wire rvfm_x_valid = dx_vld;\n\n// D's instruction as fetched, and where its early jump went\n"

@@ -1,0 +1,15 @@
+{
+  "description": "As four_rj, without the path from M to rs2",
+  "base": "min",
+  "stages": ["F", "D", "X", "M"],
+  "decode": "D",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "operand_hold": "hold",
+  "early_jump": "static_ret",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["W"],
+    "store_data": ["W"]
+  }
+}

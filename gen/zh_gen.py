@@ -20,7 +20,7 @@ Pipeline description (JSON):
   fast_branchcmp  true: separate branch comparator; false: compare in the ALU
   early_jump      "none", "static" or "static_ret": D sends some jumps itself (below); needs stage D;
                   default "none"
-  operand_hold    "reread" or "hold": how X's operands survive a stall (below); default "reread"
+  operand_hold    "reread", "hold" or "capture": how X's operands survive a stall (below); default "reread"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
       store_data  store data replaced in M, from "W"
@@ -75,6 +75,11 @@ together with the register file. It is x1's true value unless X or M holds an in
 x1, and then D leaves the return to X. So this is not a guess, and X has nothing to check. Reset does
 not clear x1, so D also leaves returns to X until x1 is first written.
 
+operand_hold "capture": as "hold", but there is no writeback buffer W. A result leaving M goes straight
+into the operand registers, or into xm_result as store data, wherever the instruction in D or X needs
+it; "W" in bypass then means this path. The immediate shares rs2's operand register, and exceptions
+take their return address from X's PC alone, so interrupts wait one cycle after a flush.
+
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
 """
@@ -111,6 +116,10 @@ OPERANDS = {"rs1": ["M", "W"], "rs2": ["M", "W"], "store_data": ["W"]}
 STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 
 
+# What operand_hold = capture supports: rs2 can't come from M, everything else can be forwarded.
+CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
+
+
 def load(name):
     with open(os.path.join(PIPES, name + ".json")) as f:
         p = json.load(f)
@@ -130,8 +139,10 @@ def load(name):
         sys.exit(f"{name}: branch_resolve = M is not supported with stage D")
     if p["early_jump"] not in ("none", "static", "static_ret") or p["early_jump"] != "none" and "D" not in p["stages"]:
         sys.exit(f"{name}: early_jump must be none, or static or static_ret with a stage D")
-    if p["operand_hold"] not in ("reread", "hold"):
-        sys.exit(f"{name}: operand_hold must be reread or hold")
+    if p["operand_hold"] not in ("reread", "hold", "capture"):
+        sys.exit(f"{name}: operand_hold must be reread, hold or capture")
+    if p["operand_hold"] == "capture" and (p["early_jump"] != "static_ret" or p["bypass"] != CAPTURE_BYPASS):
+        sys.exit(f"{name}: operand_hold = capture needs early_jump = static_ret and bypass = {CAPTURE_BYPASS}")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -185,7 +196,7 @@ def bypass(p):
             arms += [(q[rd], f"{n}'b" + "".join("1" if i == k + 1 else "0" for i in range(n)))
                      for k, q in enumerate(paths)]
             return "".join(f"{indent}{a} == {regnum} ? {v} :\n" for a, v in arms) + f"{indent}{n}'b1{'0' * (n - 1)}"
-        if p["operand_hold"] == "hold":
+        if p["operand_hold"] != "reread":
             fine, held = f"(f_{op}_fine & REGADDR_MASK)", f"d_{op}_predecoded"
             decl = "".join(f"wire [{n - 1}:0] {sel}_{case} =\n{pick(reg, rd, chr(9))};\n" for case, reg, rd in (
                 ("starved", fine, "rd_nxt"), ("go", fine, "rd_go"), ("hold", held, "rd_hold")))
@@ -452,6 +463,105 @@ end
     return head + stage + mark + x
 
 
+def capture(txt):
+    """operand_hold "capture", applied to a four-stage core (see the module doc)."""
+    t = txt
+    what = "four-stage core changed: review capture()"
+
+    def r(old, new, n=1):
+        nonlocal t
+        assert t.count(old) == n, f"{what}: {t.count(old)} of {old!r}"
+        t = t.replace(old, new)
+
+    def rx(old, new, n):
+        nonlocal t
+        t, k = re.subn(old, new, t)
+        assert k == n, f"{what}: {k} of {old!r}"
+
+    # Register numbers and function codes: fields of dx_cir instead of registers of their own
+    i=t.index("reg [W_REGADDR-1:0] d_rs1_predecoded;"); j=t.index("wire [W_REGADDR-1:0] d_rs1_predecoded_nxt")
+    t=t[:i]+"wire [W_REGADDR-1:0] d_rs1_predecoded = dx_cir[19:15] & REGADDR_MASK;\nwire [W_REGADDR-1:0] d_rs2_predecoded = dx_cir[24:20] & REGADDR_MASK;\n\n"+t[j:]
+    for k,f in (('1','19:15'),('2','24:20')):
+        r(f"reg  [W_REGADDR-1:0] dx_rs{k};",f"reg  dx_rs{k}_used;\nwire [W_REGADDR-1:0] dx_rs{k} = dx_cir[{f}] & {{W_REGADDR{{dx_rs{k}_used}}}} & REGADDR_MASK;")
+        r(f"dx_rs{k} <= {{W_REGADDR{{1'b0}}}};",f"dx_rs{k}_used <= 1'b0;",2)
+        r(f"dx_rs{k} <= d_rs{k};",f"dx_rs{k}_used <= |d_rs{k};")
+        rx(rf"\|(xm_rd|mw_rd) && \1 == dx_rs{k};",rf"dx_rs{k}_used && \1 == (dx_cir[{f}] & REGADDR_MASK);",2)
+    r(".funct3_32b (dx_funct3_32b)",".funct3_32b (dx_cir[14:12])"); r(".funct7_32b (dx_funct7_32b)",".funct7_32b (dx_cir[31:25])")
+
+    # One PC for exceptions. With X empty, dx_pc follows decode's PC a cycle late. That only matters after a
+    # flush: otherwise decode's PC doesn't change while X is empty, and only an interrupt can come that early.
+    r("(dx_vld ? dx_pc : d_pc) - (","dx_pc - (")
+    r("(m_delay_irq_entry || d_uninterruptible)","(m_delay_irq_entry || d_uninterruptible || d_flushed)")
+    r("reg x_jump_done;\n","// The cycle after a flush, dx_pc isn't the next instruction's PC yet: no interrupts.\nreg d_flushed;\nalways @ (posedge clk or negedge rst_n) begin\n	if (!rst_n)\n		d_flushed <= 1'b1;\n	else\n		d_flushed <= d_flush;\nend\n\nreg x_jump_done;\n")
+
+    # No writeback buffer: operand registers and xm_result take M's result as it is written.
+    # The immediate shares rs2's operand register; no instruction needs both in the ALU.
+    r("	if (dx_alusrc_b)\n		x_op_b = dx_imm;\n	else\n		x_op_b = x_rs2_bypass;", "	x_op_b = x_rs2_bypass; // or the immediate")
+    r("reg  [W_REGADDR-1:0] mw_rd;\nreg  [W_DATA-1:0]    mw_result;\n","")
+    r("wire [W_REGADDR-1:0] mw_rd_nxt;\n","")
+    rx(r"wire x_rs[12]_hit_mw = .*\n","",2)
+    i=t.index("wire [2:0] x_rs1_select_regs_xm_mw_starved"); j=t.index("always @ (*) begin\n	if (dx_alusrc_a)")
+    t=t[:i]+"""// rs1 comes from M's instruction, or from its operand register
+reg x_rs1_from_xm;
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n)
+		x_rs1_from_xm <= 1'b0;
+	else
+		x_rs1_from_xm <=
+			x_operand_hold ? |d_rs1_predecoded && m_stall && xm_rd == d_rs1_predecoded :
+			!dx_vld        ? |(d_rs1_raw & REGADDR_MASK) && m_stall && xm_rd == (d_rs1_raw & REGADDR_MASK) :
+			                 |(d_rs1_raw & REGADDR_MASK) && !m_trap_enter_soon && dx_rd == (d_rs1_raw & REGADDR_MASK);
+end
+assign x_rs1_bypass = x_rs1_from_xm ? xm_result : x_rdata1;
+assign x_rs2_bypass = x_rdata2;
+
+"""+t[j:]
+    r("		xm_result <= dx_csr_ren ? x_csr_rdata : x_alu_result;","		// Store data can come from the instruction ahead; anything else that needs it stalls.\n		xm_result <= dx_csr_ren ? x_csr_rdata : x_rs2_hit_xm ? m_result : x_alu_result;")
+    r("reg  [1:0]           xm_addr_align;\n","reg  [1:0]           xm_addr_align;\nreg [W_DATA-1:0] m_result;\n"); r("reg [W_DATA-1:0] m_wdata;\nreg [W_DATA-1:0] m_result;\n","reg [W_DATA-1:0] m_wdata;\n")
+    i=t.index("	// Local forwarding of store data\n"); j=t.index("	// Replicate store data"); t=t[:i]+"	m_wdata = xm_result;\n"+t[j:]
+    i=t.index("always @ (posedge clk or negedge rst_n) begin\n	if (!rst_n) begin\n		mw_result"); j=t.index("// A held operand loads only"); t=t[:i]+t[j:]
+    i=t.index("always @ (posedge clk) begin\n	if (!x_operand_hold || (|mw_rd"); j=t.index("always @ (posedge clk or negedge rst_n) begin\n	if (!rst_n)\n		d_ra")
+    t=t[:i]+"""wire [W_REGADDR-1:0] opreg_rs1 = x_operand_hold ? d_rs1_predecoded : d_rs1_raw & REGADDR_MASK;
+wire [W_REGADDR-1:0] opreg_rs2 = x_operand_hold ? d_rs2_predecoded : d_rs2_raw & REGADDR_MASK;
+wire opreg_rs1_hit = m_reg_wen && xm_rd == opreg_rs1;
+wire opreg_rs2_hit = m_reg_wen && xm_rd == opreg_rs2;
+
+always @ (posedge clk) begin
+	if (!x_operand_hold && ~|(d_rs1_raw & REGADDR_MASK))
+		x_rdata1 <= {W_DATA{1'b0}};
+	else if (!x_operand_hold || opreg_rs1_hit)
+		x_rdata1 <= opreg_rs1_hit ? m_result : regs[d_rs1_raw];
+end
+
+always @ (posedge clk) begin
+	if (!x_operand_hold && !d_alusrc_b && ~|(d_rs2_raw & REGADDR_MASK))
+		x_rdata2 <= {W_DATA{1'b0}};
+	else if (!x_operand_hold || opreg_rs2_hit && !dx_alusrc_b)
+		x_rdata2 <= !x_operand_hold && d_alusrc_b ? d_imm : opreg_rs2_hit ? m_result : regs[d_rs2_raw];
+end
+
+"""+t[j:]
+    assert not re.search(r"\bmw_|dx_imm\b(?!;| <=)", t), what
+    return t
+
+
+CAPTURE_MONITOR = """\
+// The last result written, for the monitor only: the core keeps no copy
+reg [4:0]  mw_rd;
+reg [31:0] mw_result;
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n) begin
+		mw_rd <= 5'h0;
+		mw_result <= 32'h0;
+	end else if (m_reg_wen_if_nonzero) begin
+		mw_rd <= xm_rd;
+		mw_result <= m_result;
+	end
+end
+
+"""
+
+
 def monitor_text(p):
     """Hazard3's RVFI monitor for a core it doesn't fit. Observation logic only.
 
@@ -484,6 +594,8 @@ def monitor_text(p):
                 ("d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2)", "dx_pc + 32'h4"),
                 ("|d_rs1 ? x_rs1", "|dx_rs1 ? x_rs1"), ("|d_rs2 ? x_rs2", "|dx_rs2 ? x_rs2")):
             txt = replace_once(txt, old, new, what)
+        if p["operand_hold"] == "capture":
+            txt = CAPTURE_MONITOR + txt
         return txt
     for old, new in (
             # The instruction behind a jump is squashed:
@@ -499,15 +611,17 @@ def core_text(p):
     with open(os.path.join(HERE, f"core_{p['base']}.v.in")) as f:
         txt = f.read()
     slots = dict(NAME=p["name"], RAW_STALL=raw_stall(p), BYPASS=bypass(p), STORE_DATA=store_data(p),
-                 REGFILE=regfile(p), RDATA="reg " if p["operand_hold"] == "hold" else "wire",
-                 HOLD="wire x_operand_hold = x_stall && !d_starved;\n" if p["operand_hold"] == "hold" else "",
+                 REGFILE=regfile(p), RDATA="reg " if p["operand_hold"] != "reread" else "wire",
+                 HOLD="wire x_operand_hold = x_stall && !d_starved;\n" if p["operand_hold"] != "reread" else "",
                  **branch(p))
     for slot, val in slots.items():
         n = txt.count(f"@{slot}@")
         if n != 1 and not (slot in ("OR_M_JUMP", "RDATA") and n > 1):
             sys.exit(f"template: {n} of @{slot}@")
         txt = txt.replace(f"@{slot}@", val)
-    return four_stage(p, txt) if "D" in p["stages"] else txt
+    if "D" in p["stages"]:
+        txt = four_stage(p, txt)
+    return capture(txt) if p["operand_hold"] == "capture" else txt
 
 
 def core_path(config):

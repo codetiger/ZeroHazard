@@ -1,0 +1,14 @@
+{
+  "description": "Four stages: decode and register file read ahead of X; operands held through a stall",
+  "base": "min",
+  "stages": ["F", "D", "X", "M"],
+  "decode": "D",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "operand_hold": "hold",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

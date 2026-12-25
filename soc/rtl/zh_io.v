@@ -52,14 +52,16 @@ module zh_io #(
 reg        dph;
 reg [11:0] dph_addr;
 reg        dph_write;
+// Decoded in the address phase: these two stall the CPU's data bus in the data phase, so
+// decoding dph_addr there would put the IO block on the CPU's critical paths.
+reg        is_print_char;
+reg        is_print_u32;
 
 // print_u32 sequencer: 9 characters
 reg [3:0]  hex_ctr;
 reg [31:0] hex_val;
 
 wire dph_wr = dph && dph_write;
-wire is_print_char = dph_wr && dph_addr == 12'h000;
-wire is_print_u32  = dph_wr && dph_addr == 12'h004;
 
 // Stall: print_char while FIFO full; print_u32 until all digits pushed.
 // tx_push is registered, so tx_full lags a push by one cycle: also stall
@@ -78,10 +80,14 @@ always @ (posedge clk or negedge rst_n) begin
 		dph       <= 1'b0;
 		dph_addr  <= 12'h0;
 		dph_write <= 1'b0;
+		is_print_char <= 1'b0;
+		is_print_u32  <= 1'b0;
 	end else if (hready_resp) begin
 		dph       <= aph;
 		dph_addr  <= aph_addr;
 		dph_write <= aph_write;
+		is_print_char <= aph && aph_write && aph_addr == 12'h000;
+		is_print_u32  <= aph && aph_write && aph_addr == 12'h004;
 	end
 end
 

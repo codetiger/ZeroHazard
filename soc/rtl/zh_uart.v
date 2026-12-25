@@ -14,7 +14,7 @@ module zh_uart #(
 	// TX FIFO push
 	input  wire       tx_push,
 	input  wire [7:0] tx_data,
-	output wire       tx_full,
+	output reg        tx_full,
 	output wire       tx_idle,        // FIFO empty and shifter idle
 
 	// RX: one-cycle pulse per received byte
@@ -34,7 +34,10 @@ localparam DEPTH = 1 << TX_FIFO_LOG2;
 reg [7:0]            fifo [0:DEPTH-1];
 reg [TX_FIFO_LOG2:0] wptr, rptr;
 wire                 fifo_empty = wptr == rptr;
-assign tx_full = (wptr ^ rptr) == {1'b1, {TX_FIFO_LOG2{1'b0}}};
+wire [TX_FIFO_LOG2:0] level = wptr - rptr;
+// tx_full is a register, always equal to level == DEPTH. It stalls the CPU's data bus in
+// the same cycle, so decoding it from the pointers would put the UART on the CPU's
+// critical paths.
 
 reg [W_CTR-1:0] tx_ctr;
 reg [3:0]       tx_bit;     // 0 = idle, 1..10 = start, d0..d7, stop
@@ -52,6 +55,7 @@ always @ (posedge clk or negedge rst_n) begin
 	if (!rst_n) begin
 		wptr     <= 0;
 		rptr     <= 0;
+		tx_full  <= 1'b0;
 		tx_ctr   <= 0;
 		tx_bit   <= 4'd0;
 		tx_shift <= 9'h1ff;
@@ -59,6 +63,7 @@ always @ (posedge clk or negedge rst_n) begin
 	end else begin
 		if (tx_push && !tx_full)
 			wptr <= wptr + 1'b1;
+		tx_full <= !tx_pop && (tx_full || (tx_push && level == DEPTH - 1));
 		if (tx_pop) begin
 			rptr     <= rptr + 1'b1;
 			tx_shift <= {fifo[rptr[TX_FIFO_LOG2-1:0]], 1'b0};

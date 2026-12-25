@@ -365,8 +365,8 @@ reg  [W_REGADDR-1:0] mw_rd;
 reg  [W_DATA-1:0]    mw_result;
 
 // From register file:
-wire [W_DATA-1:0]    x_rdata1;
-wire [W_DATA-1:0]    x_rdata2;
+@RDATA@ [W_DATA-1:0]    x_rdata1;
+@RDATA@ [W_DATA-1:0]    x_rdata2;
 
 // Combinational regs for muxing
 wire  [W_DATA-1:0]   x_rs1_bypass;
@@ -454,7 +454,7 @@ wire [W_REGADDR-1:0] d_rs2_predecoded_nxt = REGADDR_MASK & (
 	d_starved || !x_stall ? f_rs2_fine : d_rs2_predecoded
 );
 
-wire [W_REGADDR-1:0] xm_rd_nxt;
+@HOLD@wire [W_REGADDR-1:0] xm_rd_nxt;
 wire [W_REGADDR-1:0] mw_rd_nxt;
 
 @BYPASS@
@@ -940,23 +940,7 @@ always @ (posedge clk or negedge rst_n) begin
 	end
 end
 
-hazard3_regfile_1w2r #(
-`include "hazard3_config_inst.vh"
-) regs (
-	.clk    (clk),
-	.rst_n  (rst_n),
-	// On downstream stall, we feed D's addresses back into regfile
-	// so that output does not change.
-	.raddr1 (x_stall && !d_starved ? d_rs1 : f_rs1_coarse),
-	.rdata1 (x_rdata1),
-	.raddr2 (x_stall && !d_starved ? d_rs2 : f_rs2_coarse),
-	.rdata2 (x_rdata2),
-
-	.waddr  (xm_rd),
-	.wdata  (m_result),
-	.wen    (m_reg_wen)
-);
-
+@REGFILE@
 `ifdef RISCV_FORMAL
 `include "hazard3_rvfi_monitor.vh"
 `endif

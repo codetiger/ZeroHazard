@@ -1,0 +1,14 @@
+{
+  "description": "Stock, with operands held through a stall instead of read again",
+  "base": "min",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "operand_hold": "hold",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

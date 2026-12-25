@@ -18,6 +18,7 @@ Pipeline description (JSON):
   decode          stage that holds hazard3_decode.v; only "X" so far
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
   fast_branchcmp  true: separate branch comparator; false: compare in the ALU
+  operand_hold    "reread" or "hold": how X's operands survive a stall (below); default "reread"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
       store_data  store data replaced in M, from "W"
@@ -46,6 +47,14 @@ a cycle for every taken branch or jump. While a jump is in M:
 Decode sees such a jump as a trap (x_jump_not_except = 0): the jump has left X, so there is no
 stalled instruction for it to keep.
 
+Operand hold: the register file is read a cycle before X. With "reread" (stock) a stalled X reads its
+registers again every cycle, so X's stall, one of the latest signals in the core, selects the read
+address. With "hold" the address always comes from the next instruction, and the stall only decides
+whether the read data registers load. What a held operand can miss is a register written after it was
+read. That value is in W the cycle after the write, so a held operand loads it from there. The bypass
+selects are likewise worked out for both cases, with the stall choosing between them at the end.
+The values X uses and the cycle counts are the same as with "reread".
+
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
 """
@@ -68,10 +77,14 @@ PIPES = os.path.join(HERE, "pipelines")
 # In-flight instructions older than the one in X, youngest first. "ready" is the condition
 # for the result to be available for bypass (None: always). "late" is the stage where a store in X
 # can still pick up the producer's value: M's instruction will be in W when the store is in M.
+# "rd_nxt" is the stage's rd in the next cycle; "rd_go" is the same when X has an instruction that
+# moves on (so M isn't stalled), "rd_hold" when X's instruction stays (so M gets a bubble or stalls).
 PRODUCERS = [
     dict(stage="M", tag="xm", rd="xm_rd", rd_nxt="xm_rd_nxt", result="xm_result",
-         ready="!m_generating_result", late="W"),
-    dict(stage="W", tag="mw", rd="mw_rd", rd_nxt="mw_rd_nxt", result="mw_result", ready=None, late=None),
+         ready="!m_generating_result", late="W",
+         rd_go="(m_trap_enter_soon@OR_M_JUMP@ ? 5'h0 : d_rd)", rd_hold="(m_stall ? xm_rd : 5'h0)"),
+    dict(stage="W", tag="mw", rd="mw_rd", rd_nxt="mw_rd_nxt", result="mw_result", ready=None, late=None,
+         rd_go="(xm_except == EXCEPT_NONE ? xm_rd : mw_rd)", rd_hold="mw_rd_nxt"),
 ]
 OPERANDS = {"rs1": ["M", "W"], "rs2": ["M", "W"], "store_data": ["W"]}
 STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
@@ -81,7 +94,8 @@ def load(name):
     with open(os.path.join(PIPES, name + ".json")) as f:
         p = json.load(f)
     want = {"base", "stages", "decode", "branch_resolve", "fast_branchcmp", "bypass"}
-    keys = set(p) - {"description"}
+    p.setdefault("operand_hold", "reread")
+    keys = set(p) - {"description", "operand_hold"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     for key, ok in (("base", "min"), ("stages", ["F", "X", "M"]), ("decode", "X")):
@@ -89,6 +103,8 @@ def load(name):
             sys.exit(f"{name}: {key} = {p[key]!r} is not supported yet (only {ok!r})")
     if p["branch_resolve"] not in ("X", "M"):
         sys.exit(f"{name}: branch_resolve must be X or M")
+    if p["operand_hold"] not in ("reread", "hold"):
+        sys.exit(f"{name}: operand_hold must be reread or hold")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -136,18 +152,61 @@ def bypass(p):
         n = len(paths) + 1
         sel = f"x_{op}_select_" + "_".join(["regs"] + [q["tag"] for q in paths])
         nxt = f"d_{op}_predecoded_nxt"
-        arms = [("5'h00", f"{n}'b" + "0" * n)]
-        arms += [(q["rd_nxt"], f"{n}'b" + "".join("1" if i == k + 1 else "0" for i in range(n)))
-                 for k, q in enumerate(paths)]
+        def pick(regnum, rd, indent):
+            """Select for source register `regnum`, given each producer's next rd."""
+            arms = [("5'h00", f"{n}'b" + "0" * n)]
+            arms += [(q[rd], f"{n}'b" + "".join("1" if i == k + 1 else "0" for i in range(n)))
+                     for k, q in enumerate(paths)]
+            return "".join(f"{indent}{a} == {regnum} ? {v} :\n" for a, v in arms) + f"{indent}{n}'b1{'0' * (n - 1)}"
+        if p["operand_hold"] == "hold":
+            fine, held = f"(f_{op}_fine & REGADDR_MASK)", f"d_{op}_predecoded"
+            decl = "".join(f"wire [{n - 1}:0] {sel}_{case} =\n{pick(reg, rd, chr(9))};\n" for case, reg, rd in (
+                ("starved", fine, "rd_nxt"), ("go", fine, "rd_go"), ("hold", held, "rd_hold")))
+            nxt_val = f"\t\t\tx_operand_hold ? {sel}_hold : d_starved ? {sel}_starved : {sel}_go"
+        else:
+            decl, nxt_val = "", pick(nxt, "rd_nxt", "\t\t\t")
         num = "x_rdata" + op[2]
         mux = [f"({num} & {{W_DATA{{{sel}[{n - 1}]}}}})"]
         mux += [f"({q['result']} & {{W_DATA{{{sel}[{n - 2 - k}]}}}})" for k, q in enumerate(paths)]
-        out.append(f"reg [{n - 1}:0] {sel};\n\n"
+        out.append(f"{decl}reg [{n - 1}:0] {sel};\n\n"
                    "always @ (posedge clk or negedge rst_n) begin\n\tif (!rst_n) begin\n"
                    f"\t\t{sel} <= {n}'d0;\n\tend else begin\n\t\t{sel} <=\n"
-                   + "".join(f"\t\t\t{a} == {nxt} ? {v} :\n" for a, v in arms)
-                   + f"\t\t\t{n}'b1{'0' * (n - 1)};\n\tend\nend\n\n"
+                   + f"{nxt_val};\n\tend\nend\n\n"
                    f"assign x_{op}_bypass =\n\t" + " |\n\t".join(mux) + ";\n")
+    return "\n".join(out)
+
+
+REGFILE_REREAD = """\
+hazard3_regfile_1w2r #(
+`include "hazard3_config_inst.vh"
+) regs (
+	.clk    (clk),
+	.rst_n  (rst_n),
+	// On downstream stall, we feed D's addresses back into regfile
+	// so that output does not change.
+	.raddr1 (x_stall && !d_starved ? d_rs1 : f_rs1_coarse),
+	.rdata1 (x_rdata1),
+	.raddr2 (x_stall && !d_starved ? d_rs2 : f_rs2_coarse),
+	.rdata2 (x_rdata2),
+
+	.waddr  (xm_rd),
+	.wdata  (m_result),
+	.wen    (m_reg_wen)
+);
+"""
+
+
+def regfile(p):
+    if p["operand_hold"] == "reread":
+        return REGFILE_REREAD
+    out = ["// A held operand loads only a register written since it was read, from W.\n"
+           "reg [W_DATA-1:0] regs [0:EXTENSION_E ? 15 : 31];\n\n"
+           "always @ (posedge clk) begin\n\tif (m_reg_wen)\n\t\tregs[xm_rd] <= m_result;\nend\n"]
+    for op in ("rs1", "rs2"):
+        num = "x_rdata" + op[2]
+        out.append(f"always @ (posedge clk) begin\n"
+                   f"\tif (!x_operand_hold || (|mw_rd && mw_rd == d_{op}_predecoded))\n"
+                   f"\t\t{num} <= x_operand_hold ? mw_result : regs[f_{op}_coarse];\nend\n")
     return "\n".join(out)
 
 
@@ -211,10 +270,13 @@ def monitor_text():
 def core_text(p):
     with open(os.path.join(HERE, f"core_{p['base']}.v.in")) as f:
         txt = f.read()
-    slots = dict(NAME=p["name"], RAW_STALL=raw_stall(p), BYPASS=bypass(p), STORE_DATA=store_data(p), **branch(p))
+    slots = dict(NAME=p["name"], RAW_STALL=raw_stall(p), BYPASS=bypass(p), STORE_DATA=store_data(p),
+                 REGFILE=regfile(p), RDATA="reg " if p["operand_hold"] == "hold" else "wire",
+                 HOLD="wire x_operand_hold = x_stall && !d_starved;\n" if p["operand_hold"] == "hold" else "",
+                 **branch(p))
     for slot, val in slots.items():
         n = txt.count(f"@{slot}@")
-        if n != 1 and not (slot == "OR_M_JUMP" and n > 1):
+        if n != 1 and not (slot in ("OR_M_JUMP", "RDATA") and n > 1):
             sys.exit(f"template: {n} of @{slot}@")
         txt = txt.replace(f"@{slot}@", val)
     return txt

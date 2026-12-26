@@ -78,7 +78,8 @@ not clear x1, so D also leaves returns to X until x1 is first written.
 operand_hold "capture": as "hold", but there is no writeback buffer W. A result leaving M goes straight
 into the operand registers, or into xm_result as store data, wherever the instruction in D or X needs
 it; "W" in bypass then means this path. The immediate shares rs2's operand register, and exceptions
-take their return address from X's PC alone, so interrupts wait one cycle after a flush.
+take their return address from X's PC alone, so interrupts wait one cycle after a flush. An early
+return takes its target from the register file's rs1 port instead of a copy of x1.
 
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
@@ -541,6 +542,16 @@ always @ (posedge clk) begin
 end
 
 """+t[j:]
+    # A return's rs1 is x1, so the register file already reads its target. Only x1's bit 1 is copied, to know
+    # early that the target is misaligned.
+    r("reg  [W_ADDR-1:0] d_ra; // copy of x1, for returns", "reg  d_ra_misaligned; // copy of x1's bit 1, for returns\n"
+      "reg  [W_DATA-1:0] regs [0:EXTENSION_E ? 15 : 31];\nwire [W_DATA-1:0] d_rs1_rdata = regs[d_rs1_raw];")
+    r("reg [W_DATA-1:0] regs [0:EXTENSION_E ? 15 : 31];\n\n", "")
+    r("d_is_ret && !d_ra[1]", "d_is_ret && !d_ra_misaligned")
+    r("{d_ra[W_ADDR-1:1], 1'b0}", "{d_rs1_rdata[W_ADDR-1:1], 1'b0}")
+    r("d_ra <= {{W_ADDR-2{1'b0}}, 2'b10};", "d_ra_misaligned <= 1'b1;")
+    r("		d_ra <= m_result;", "		d_ra_misaligned <= m_result[1];")
+    r("m_result : regs[d_rs1_raw]", "m_result : d_rs1_rdata")
     assert not re.search(r"\bmw_|dx_imm\b(?!;| <=)", t), what
     return t
 

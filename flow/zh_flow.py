@@ -78,11 +78,19 @@ def generated_core(config):
     return path
 
 
+def generated_frontend_sha256(config):
+    core = generated_core(config) if config else None
+    path = core and os.path.join(os.path.dirname(core), "hazard3_frontend.v")
+    return sha256(path) if path and os.path.exists(path) else None
+
+
 def cpu_files(config):
+    """Hazard3's files, each replaced by the generated one of the same name if there is one."""
     core = generated_core(config)
+    gen = os.path.dirname(core) if core else None
     with open(os.path.join(H3HDL, "hazard3.f")) as f:
         names = [l.split()[1] for l in f if l.startswith("file ")]
-    return [core if core and n == "hazard3_core.v" else os.path.join(H3HDL, n) for n in names]
+    return [os.path.join(gen if gen and os.path.exists(os.path.join(gen, n)) else H3HDL, n) for n in names]
 
 
 # Debug Module + reset synchroniser used by the SoC (not part of the core).
@@ -119,6 +127,7 @@ def versions(config=None):
         "hazard3_hdl_changed": changed,
         "hazard3_hdl_diff_sha256": hashlib.sha256(diff).hexdigest() if diff else None,
         "generated_core_sha256": sha256(generated_core(config)) if config and generated_core(config) else None,
+        "generated_frontend_sha256": generated_frontend_sha256(config),
         "device": DEVICE,
         "timing_model": "stock" if STOCK_TIMING else "noasyncq",
         "chipdb_sha256": None if STOCK_TIMING else sha256(CHIPDB_ZH),

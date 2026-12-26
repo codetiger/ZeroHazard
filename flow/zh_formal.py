@@ -291,7 +291,8 @@ def setup(cfg, depth=None):
         patch_monitor(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         make_wrapper(cfg, os.path.join(core, "hdl", "hazard3_rvfi_wrapper.v"))
         if gen:
-            shutil.copy(gen, os.path.join(core, "hdl", "hazard3_core.v"))
+            for f in glob.glob(os.path.join(os.path.dirname(gen), "*.v")):
+                shutil.copy(f, os.path.join(core, "hdl"))
             patch_monitor_rs2(os.path.join(core, "hdl", "hazard3_rvfi_monitor.vh"))
         gs = groups(cfg)
         for g, txt in gs.items():

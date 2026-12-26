@@ -3,11 +3,13 @@
 
   zh_gen.py build  NAME...   write the core and its config header
   zh_gen.py equiv  NAME...   prove a core cycle-equivalent to stock Hazard3 (Yosys equiv_*)
+  zh_gen.py queue  NAME...   prove a generated fetch unit equal to Hazard3's
   zh_gen.py list             describe every pipeline in gen/pipelines/
 
 NAME is a file in gen/pipelines/ without .json. A generated core is a config of its own,
 <base>_zh_<NAME>, so every flow script takes it like a Hazard3 config:
   build/gen/<config>/hazard3_core.v           replaces hazard3_core.v (same ports and parameters)
+  build/gen/<config>/hazard3_frontend.v       only with fetch_queue = "lutram": replaces hazard3_frontend.v
   build/gen/<config>/hazard3_rvfi_monitor.vh  only with jumps from M or a stage D: matching RVFI monitor
   soc/configs/generated/cfg_<config>.vh       CPU parameters
 Hazard3's other modules are used unchanged.
@@ -21,6 +23,7 @@ Pipeline description (JSON):
   early_jump      "none", "static" or "static_ret": D sends some jumps itself (below); needs stage D;
                   default "none"
   operand_hold    "reread", "hold" or "capture": how X's operands survive a stall (below); default "reread"
+  fetch_queue     "regs" (stock) or "lutram": what holds the fetched instructions; default "regs"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
       store_data  store data replaced in M, from "W"
@@ -81,6 +84,11 @@ it; "W" in bypass then means this path. The immediate shares rs2's operand regis
 take their return address from X's PC alone, so interrupts wait one cycle after a flush. An early
 return takes its target from the register file's rs1 port instead of a copy of x1.
 
+fetch_queue "lutram": the two-entry fetch queue keeps its instructions in LUT RAM, with a one-bit read
+and write pointer, instead of shifting them through registers. The valid and error bits stay in
+registers, so the fetch unit behaves the same in every cycle ("queue" proves it). It is Hazard3's
+hazard3_frontend.v with only those lines changed (frontend_text()).
+
 The template gen/core_min.v.in is Hazard3's hazard3_core.v cut down to the min feature set,
 with the stall, bypass and store-forwarding logic left to this script.
 """
@@ -127,7 +135,8 @@ def load(name):
     want = {"base", "stages", "decode", "branch_resolve", "fast_branchcmp", "bypass"}
     p.setdefault("operand_hold", "reread")
     p.setdefault("early_jump", "none")
-    keys = set(p) - {"description", "operand_hold", "early_jump"}
+    p.setdefault("fetch_queue", "regs")
+    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     if p["base"] != "min":
@@ -144,6 +153,8 @@ def load(name):
         sys.exit(f"{name}: operand_hold must be reread, hold or capture")
     if p["operand_hold"] == "capture" and (p["early_jump"] != "static_ret" or p["bypass"] != CAPTURE_BYPASS):
         sys.exit(f"{name}: operand_hold = capture needs early_jump = static_ret and bypass = {CAPTURE_BYPASS}")
+    if p["fetch_queue"] not in ("regs", "lutram"):
+        sys.exit(f"{name}: fetch_queue must be regs or lutram")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -635,6 +646,51 @@ def core_text(p):
     return capture(txt) if p["operand_hold"] == "capture" else txt
 
 
+QUEUE_RAM = """
+// Queue entries in LUT RAM. Each pointer is one bit; the depth of 16 is that of a RAM16 cell.
+always @ (posedge clk)
+	if (fifo_push || fifo_dbg_inject)
+		fifo_ram[{3'd0, fifo_wptr}] <= fifo_dbg_inject ? dbg_instr_data : mem_data;
+
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n) begin
+		fifo_wptr <= 1'b0;
+		fifo_rptr <= 1'b0;
+	end else if (jump_now) begin
+		fifo_wptr <= 1'b0;
+		fifo_rptr <= 1'b0;
+	end else begin
+		fifo_wptr <= fifo_wptr ^ (fifo_push || fifo_dbg_inject);
+		fifo_rptr <= fifo_rptr ^ fifo_pop;
+	end
+end
+"""
+
+
+def frontend_source():
+    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_frontend.v")) as f:
+        return f.read()
+
+
+def frontend_text():
+    """Hazard3's fetch unit with fetch_queue = lutram."""
+    txt = frontend_source()
+    for old, new in (
+            ("reg  [W_DATA-1:0]    fifo_mem          [0:FIFO_DEPTH];\n",
+             '(* ram_style = "distributed" *) reg [W_DATA-1:0] fifo_ram [0:15];\nreg fifo_wptr, fifo_rptr;\n'),
+            ("localparam FIFO_DEPTH = 2;", "localparam FIFO_DEPTH = 2; // fixed: fifo_wptr and fifo_rptr are one bit"),
+            ("= fifo_mem[0];", "= fifo_ram[{3'd0, fifo_rptr}];"),
+            ("	fifo_mem[FIFO_DEPTH] = mem_data;\n", ""),
+            ("			fifo_mem[i] <= 32'd0;\n", ""),
+            ("				fifo_mem[i]          <= fifo_valid[i + 1] ? fifo_mem[i + 1]          : mem_data;\n", ""),
+            ("			fifo_mem[0] <= dbg_instr_data;\n", ""),
+            ("		fifo_valid_hw[FIFO_DEPTH] <= 2'b00;\n	end\nend\n",
+             "		fifo_valid_hw[FIFO_DEPTH] <= 2'b00;\n	end\nend\n" + QUEUE_RAM)):
+        txt = replace_once(txt, old, new, "hazard3_frontend.v changed: review frontend_text()")
+    assert "fifo_mem" not in txt
+    return "// Generated by gen/zh_gen.py from Hazard3's hazard3_frontend.v (fetch_queue = lutram)\n" + txt
+
+
 def core_path(config):
     return os.path.join(ROOT, "build", "gen", config, "hazard3_core.v")
 
@@ -659,6 +715,11 @@ def build(name):
         write(monitor, monitor_text(p))
     elif os.path.exists(monitor):
         os.remove(monitor)
+    frontend = os.path.join(os.path.dirname(core_path(p["config"])), "hazard3_frontend.v")
+    if p["fetch_queue"] == "lutram":
+        write(frontend, frontend_text())
+    elif os.path.exists(frontend):
+        os.remove(frontend)
     print(f"{p['config']}: {core_path(p['config'])} (sha256 {hashlib.sha256(txt.encode()).hexdigest()[:12]})")
     return p
 
@@ -694,6 +755,8 @@ def equiv(name):
     p = build(name)
     if p["branch_resolve"] != "X" or "D" in p["stages"]:
         sys.exit(f"{name}: not cycle-equivalent to Hazard3 by design (branch_resolve = M or a stage D)")
+    if p["fetch_queue"] != "regs":
+        sys.exit(f"{name}: prove the fetch unit with `queue`, and the core with fetch_queue = regs")
     stock = f"{p['base']}_rb0_fbc{int(p['fast_branchcmp'])}"
     out = os.path.join(ROOT, "build", "gen", p["config"], "equiv")
     write(os.path.join(out, "hazard3_formal_regression.vh"), INVARIANT)
@@ -734,21 +797,124 @@ def equiv(name):
     return ok
 
 
+# Both fetch units with the same inputs. The bus assumptions are what hazard3_cpu_1port.v and
+# hazard3_cpu_2port.v guarantee: data only for an accepted request, and a new request accepted only
+# when the one before has its data.
+QUEUE_MITER = """
+module zh_queue_miter #(
+`include "hazard3_config.vh"
+) (
+	input wire clk, input wire rst_n,
+@INPUTS@
+);
+@OUTPUTS@
+zh_gold #(
+`include "hazard3_config_inst.vh"
+) gold (.clk (clk), .rst_n (rst_n)@GOLD@);
+zh_gate #(
+`include "hazard3_config_inst.vh"
+) gate (.clk (clk), .rst_n (rst_n)@GATE@);
+
+wire accepted = gold_mem_addr_vld && mem_addr_rdy;
+reg dph;
+always @ (posedge clk or negedge rst_n)
+	if (!rst_n) dph <= 1'b0; else dph <= accepted || dph && !mem_data_vld;
+initial assume (!rst_n);
+always @ (*) assume (!mem_data_vld || dph);
+always @ (*) assume (!(accepted && dph) || mem_data_vld);
+
+wire [1:0] vld, pending, flushing;
+wire       hold, wptr, rptr;
+wire [31:0] gold0, gold1, gate0, gate1;
+assign {vld, pending, flushing, hold, gold1, gold0} = gold_zh_state;
+assign {wptr, rptr, gate1, gate0} = gate_zh_state;
+always @ (*) if (rst_n) begin
+@SAME@
+	assert (vld != 2'b10);
+	assert (pending == dph + hold);
+	assert (flushing <= pending);
+	assert (vld[0] + vld[1] + pending - flushing <= 3'd2);
+	assert (wptr == rptr ^ vld[0] ^ vld[1]);
+	assert (!vld[0] || gold0 == (rptr ? gate1 : gate0));
+	assert (!vld[1] || gold1 == (rptr ? gate0 : gate1));
+end
+endmodule
+"""
+# Registers both fetch units have; equal in every cycle.
+QUEUE_SAME = ["fetch_addr", "fetch_priv", "btb_prev_start_of_overhanging", "mem_aph_hwvld", "mem_addr_hold",
+              "reset_holdoff", "pending_fetches", "ctr_flush_pending", "mem_data_hwvld", "mem_data_predbranch",
+              "buf_contents", "buf_level", "cir_vld"] + [
+              f"fifo_{x}[{i}]" for x in ("err", "break_any", "break_d_mode", "predbranch", "valid_hw") for i in (0, 1)]
+
+
+def queue(name, mutate=None):
+    """Prove the generated fetch unit equal to Hazard3's: every output in every cycle, by induction.
+    mutate: (old, new) in the generated unit, to check that the proof can fail."""
+    import zh_flow
+    p = build(name)
+    if p["fetch_queue"] != "lutram":
+        sys.exit(f"{name}: uses Hazard3's own fetch unit")
+    out = os.path.join(ROOT, "build", "gen", p["config"], "queue")
+    gold, gate = frontend_source(), frontend_text()
+    if mutate:
+        gate = replace_once(gate, *mutate, "mutation")
+    ports = re.findall(r"^\t(input|output)\s+(?:wire|reg)\s+(\[[^\]]+\])?\s*(\w+)", gold[:gold.index("\n);")], re.M)
+    ports = [q for q in ports if q[2] not in ("clk", "rst_n")]
+    outs = [q for q in ports if q[0] == "output"]
+
+    def unit(txt, tag, width, state):
+        """A copy with its registers visible to the miter."""
+        same = "{" + ", ".join(QUEUE_SAME) + "}"
+        txt = replace_once(txt, "module hazard3_frontend", f"module zh_{tag}", "frontend")
+        txt = replace_once(txt, "	input  wire              clk,\n", f"	output wire [255:0] zh_same,\n	output wire [{width - 1}:0] zh_state,\n"
+                           "	input  wire              clk,\n", "frontend")
+        i = txt.rindex("endmodule")
+        return txt[:i] + f"assign zh_same = {same};\nassign zh_state = {state};\n" + txt[i:]
+    write(os.path.join(out, "gold.v"), unit(gold, "gold", 71,
+          "{fifo_valid[1], fifo_valid[0], pending_fetches, ctr_flush_pending, mem_addr_hold, fifo_mem[1], fifo_mem[0]}"))
+    write(os.path.join(out, "gate.v"), unit(gate, "gate", 66, "{fifo_wptr, fifo_rptr, fifo_ram[1], fifo_ram[0]}"))
+    decl = [f"	{w} {n}" for d, w, n in ports if d == "input"]
+    miter = QUEUE_MITER
+    extra = [("output", "[255:0]", "zh_same")]
+    for slot, val in dict(
+            INPUTS=",\n".join("	input wire" + d for d in decl),
+            OUTPUTS="wire [70:0] gold_zh_state;\nwire [65:0] gate_zh_state;\n" + "\n".join(
+                f"wire {w} gold_{n}, gate_{n};" for _, w, n in outs + extra),
+            SAME="\n".join(f"	assert (gold_{n} == gate_{n});" for _, _, n in outs + extra),
+            **{t.upper(): "".join(f", .{n} ({n if d == 'input' else t + '_' + n})"
+                                  for d, _, n in ports + extra + [("output", "", "zh_state")]) for t in ("gold", "gate")}).items():
+        miter = replace_once(miter, f"@{slot}@", val, "miter")
+    write(os.path.join(out, "miter.v"), miter)
+    ys = (f"{zh_flow.read_verilog_cmd(p['config'])} -formal {out}/gold.v {out}/gate.v {out}/miter.v "
+          f"{os.path.join(zh_flow.H3HDL, 'hazard3_instr_decompress.v')}\n"
+          "hierarchy -check -top zh_queue_miter\nproc\nflatten\nopt_clean\nmemory\nopt -full\nasync2sync\n"
+          "chformal -lower\nopt_clean\nselect -assert-min 30 t:$assert\n"
+          "sat -tempinduct -prove-asserts -set-assumes -maxsteps 4 -verify zh_queue_miter\n")
+    with open(os.path.join(out, "queue.ys"), "w") as f:
+        f.write(ys)
+    r = subprocess.run([zh_flow.YOSYS, "-q", "-l", os.path.join(out, "queue.log"), "-s", os.path.join(out, "queue.ys")],
+                       capture_output=True, text=True)
+    print(f"{p['config']} fetch unit vs hazard3_frontend.v: {'EQUAL' if r.returncode == 0 else 'NOT PROVEN'}")
+    if r.returncode:
+        print("  " + "\n  ".join((r.stdout + r.stderr).strip().splitlines()[-4:]))
+    return r.returncode == 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "equiv", "list"])
+    ap.add_argument("cmd", choices=["build", "equiv", "queue", "list"])
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.cmd == "list":
         for f in sorted(os.listdir(PIPES)):
             p = load(f[:-5])
             print(f"{p['name']:<14} {''.join(p['stages']):<4} fbc={int(p['fast_branchcmp'])} branch={p['branch_resolve']} "
-                  f"early_jump={p['early_jump']} operands={p['operand_hold']} " +
+                  f"early_jump={p['early_jump']} operands={p['operand_hold']} queue={p['fetch_queue']} " +
                   " ".join(f"{k}<-{'+'.join(v) or 'none'}" for k, v in p["bypass"].items()))
         return
     if not a.names:
         ap.error("give at least one pipeline name")
-    ok = [build(n) if a.cmd == "build" else equiv(n) for n in a.names]
+    ok = [dict(build=build, equiv=equiv, queue=queue)[a.cmd](n) for n in a.names]
     sys.exit(0 if all(ok) else 1)
 
 

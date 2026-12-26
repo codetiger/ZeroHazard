@@ -1,0 +1,15 @@
+{
+  "description": "Hazard3's own pipeline, with the fetch queue, counters and mscratch in LUT RAM",
+  "base": "min",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "fetch_queue": "lutram",
+  "csr_storage": "lutram",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

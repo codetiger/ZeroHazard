@@ -78,10 +78,11 @@ def generated_core(config):
     return path
 
 
-def generated_frontend_sha256(config):
+def generated_units_sha256(config):
+    """Hashes of the other Hazard3 modules the generator replaces for this config."""
     core = generated_core(config) if config else None
-    path = core and os.path.join(os.path.dirname(core), "hazard3_frontend.v")
-    return sha256(path) if path and os.path.exists(path) else None
+    paths = [os.path.join(os.path.dirname(core), n) for n in ("hazard3_frontend.v", "hazard3_csr.v")] if core else []
+    return {os.path.basename(q): sha256(q) for q in paths if os.path.exists(q)}
 
 
 def cpu_files(config):
@@ -127,7 +128,7 @@ def versions(config=None):
         "hazard3_hdl_changed": changed,
         "hazard3_hdl_diff_sha256": hashlib.sha256(diff).hexdigest() if diff else None,
         "generated_core_sha256": sha256(generated_core(config)) if config and generated_core(config) else None,
-        "generated_frontend_sha256": generated_frontend_sha256(config),
+        "generated_units_sha256": generated_units_sha256(config),
         "device": DEVICE,
         "timing_model": "stock" if STOCK_TIMING else "noasyncq",
         "chipdb_sha256": None if STOCK_TIMING else sha256(CHIPDB_ZH),

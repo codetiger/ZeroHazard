@@ -19,7 +19,7 @@ CPU_FILES   ?= $(shell sed -n 's/^file //p' $(H3)/hazard3.f | sed 's|^|$(H3)/|')
 # ZeroHazard-generated cores (config <base>_zh_<name>, see gen/zh_gen.py) replace hazard3_core.v and,
 # if they have their own, other files.
 ifneq ($(findstring _zh_,$(CONFIG)),)
-GEN_FILES   := $(ROOT)/build/gen/$(CONFIG)/hazard3_core.v $(wildcard $(ROOT)/build/gen/$(CONFIG)/hazard3_frontend.v)
+GEN_FILES   := $(ROOT)/build/gen/$(CONFIG)/hazard3_core.v $(wildcard $(addprefix $(ROOT)/build/gen/$(CONFIG)/,hazard3_frontend.v hazard3_csr.v))
 override CPU_FILES := $(GEN_FILES) $(filter-out $(addprefix $(H3)/,$(notdir $(GEN_FILES))),$(CPU_FILES))
 # First on the include path: a generated core can have its own RVFI monitor.
 GEN_INC     := -I$(ROOT)/build/gen/$(CONFIG)

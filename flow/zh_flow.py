@@ -233,6 +233,12 @@ def parse_stat_json(path):
 
 RELAXED_DELAY_PS = 100000
 
+# Register optimization for the baseline comparison (--ff-opt), None by default.
+#   dff:    abc9 -dff. Moves no registers here: most have an asynchronous reset, which abc9 can't take.
+#   retime: ABC's retiming ("abc -dff -D 1") on the gates before mapping. The result is not checked for
+#           equivalence, so use it for area and timing only.
+FF_OPT = None
+
 
 def synth_cmds(opts, final_opts="", seed=None, relaxed=False):
     """synth_gowin, optionally with the netlist shuffled (seed >= 1) before LUT mapping."""
@@ -240,18 +246,22 @@ def synth_cmds(opts, final_opts="", seed=None, relaxed=False):
     if seed is None:
         return f"{sy} {final_opts}\n"
     delay = f" -D {RELAXED_DELAY_PS}" if relaxed else ""
+    dff = " -dff" if FF_OPT == "dff" else ""
+    begin = f"{sy} -run begin:map_luts\n"
+    if FF_OPT == "retime":
+        begin = f"{sy} -run begin:map_ffs\nsimplemap\nabc -dff -D 1\n{sy} -run map_ffs:map_luts\n"
     # The map_luts step of synth_gowin, written out so that abc9 can take a delay target.
-    return (f"{sy} -run begin:map_luts\n"
+    return (begin +
             f"rename -scramble-name -seed {seed}\n"
             "sort\n"
             "read_verilog -icells -lib -specify +/abc9_model.v\n"
-            f"abc9 -maxlut 8 -W 500{delay}\n"
+            f"abc9{dff} -maxlut 8 -W 500{delay}\n"
             "clean\n"
             f"{sy} {final_opts} -run map_cells:\n")
 
 
 def area_one(config, seed, relaxed):
-    out = os.path.join(BUILD, "area_seeds", config, f"{'relaxed' if relaxed else 'default'}{seed}")
+    out = os.path.join(BUILD, "area_seeds", config + ff_tag(), f"{'relaxed' if relaxed else 'default'}{seed}")
     os.makedirs(out, exist_ok=True)
     files = " ".join(cpu_files(config) + [os.path.join(RTL, "zh_cpu_ooc.v")])
     script = os.path.join(out, "area.ys")
@@ -263,21 +273,27 @@ def area_one(config, seed, relaxed):
     return parse_stat_json(os.path.join(out, "stat.json"))["groups"]
 
 
+def ff_tag():
+    return f"_{FF_OPT}" if FF_OPT else ""
+
+
 def cmd_area_seeds(args):
+    global FF_OPT
+    FF_OPT = args.ff_opt
     seeds = list(range(1, args.seeds + 1))
     jobs = [(relaxed, s) for relaxed in (False, True) for s in seeds]
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
         groups = list(ex.map(lambda j: area_one(args.config, j[1], j[0]), jobs))
     res = {"config": args.config, "kind": "area_ooc_seeds", "versions": versions(args.config), "seeds": seeds,
-           "relaxed_delay_ps": RELAXED_DELAY_PS}
+           "relaxed_delay_ps": RELAXED_DELAY_PS, "ff_opt": FF_OPT}
     for relaxed, name in ((False, "default"), (True, "relaxed")):
         runs = [g for (r, _), g in zip(jobs, groups) if r == relaxed]
         v = [g["LUT_EQ_PLUS_FF"] for g in runs]
         res[name] = {"runs": runs, "median": statistics.median(v), "min": min(v), "max": max(v),
                      "stdev": statistics.stdev(v) if len(v) > 1 else 0.0}
-        print(f"{args.config} {name}: LUT_EQ+FF median {res[name]['median']:.0f} "
+        print(f"{args.config}{ff_tag()} {name}: LUT_EQ+FF median {res[name]['median']:.0f} "
               f"(min {min(v)}, max {max(v)}, sd {res[name]['stdev']:.0f}, n={len(v)})")
-    save(res, args.config, "area_seeds.json")
+    save(res, args.config, f"area{ff_tag()}_seeds.json")
 
 
 def cmd_area(args):
@@ -396,7 +412,11 @@ def set_timing(args):
 
 
 def cmd_pnr(args):
-    sfx = set_timing(args)
+    global FF_OPT
+    FF_OPT = args.ff_opt
+    if FF_OPT and not args.netlist_seeds:
+        sys.exit("--ff-opt needs --netlist-seeds")
+    sfx = set_timing(args) + ff_tag()
     out = os.path.join(BUILD, "pnr", args.config + sfx)
     seeds = list(range(1, args.seeds + 1))
     if args.netlist_seeds:
@@ -418,14 +438,14 @@ def cmd_pnr(args):
     good = [x for x in fm if x]
     res = {
         "config": args.config, "kind": "pnr_soc", "versions": versions(args.config),
-        "netlist_seeds": args.netlist_seeds, "constraint_mhz": args.freq, "pll_mhz": f_sys, "seeds": seeds, "runs": runs,
+        "netlist_seeds": args.netlist_seeds, "ff_opt": FF_OPT, "constraint_mhz": args.freq, "pll_mhz": f_sys, "seeds": seeds, "runs": runs,
         "fmax_mhz": fm,
         "fmax_median": statistics.median(good) if good else None,
         "fmax_min": min(good) if good else None,
         "fmax_max": max(good) if good else None,
     }
     save(res, args.config, f"pnr{sfx}.json")
-    print(f"{args.config}: Fmax median {res['fmax_median']:.2f} MHz "
+    print(f"{args.config}{ff_tag()}: Fmax median {res['fmax_median']:.2f} MHz "
           f"(min {res['fmax_min']:.2f}, max {res['fmax_max']:.2f}, n={len(good)}/{len(seeds)})"
           if good else f"{args.config}: all P&R runs failed, see {out}")
     if runs and runs[0].get("ok"):
@@ -486,6 +506,8 @@ def main():
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--netlist-seeds", action="store_true", help="give every seed its own shuffled netlist")
     p.set_defaults(fn=cmd_pnr)
+    for x in (q, p):
+        x.add_argument("--ff-opt", choices=["dff", "retime"], help="baseline comparison: register optimization")
     b = sub.add_parser("bitstream"); b.add_argument("config")
     b.add_argument("--mhz", type=float, required=True)
     b.add_argument("--seeds", type=int, default=10)

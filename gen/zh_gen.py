@@ -17,7 +17,7 @@ NAME is a file in gen/pipelines/ without .json. A generated core is a config of 
 Hazard3's other modules are used unchanged.
 
 Pipeline description (JSON):
-  base            feature set: "min" (RV32I) or "minc" (RV32IC)
+  base            feature set: "min" (RV32I), "minc" (RV32IC) or "mcu" (RV32IMC, sequential multiply/divide)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -151,13 +151,16 @@ def load(name):
     keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    if p["base"] not in ("min", "minc"):
-        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min' and 'minc')")
+    if p["base"] not in ("min", "minc", "mcu"):
+        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc' and 'mcu')")
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
+    p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
     if (p["stages"], p["decode"]) not in ((["F", "X", "M"], "X"), (["F", "D", "X", "M"], "D")):
         sys.exit(f"{name}: stages must be F, X, M with decode in X, or F, D, X, M with decode in D")
     if p["branch_resolve"] not in ("X", "M"):
         sys.exit(f"{name}: branch_resolve must be X or M")
+    if p["branch_resolve"] == "M" and p["m"]:
+        sys.exit(f"{name}: branch_resolve = M is not supported with multiply/divide")
     if p["branch_resolve"] == "M" and "D" in p["stages"]:
         sys.exit(f"{name}: branch_resolve = M is not supported with stage D")
     if p["early_jump"] not in ("none", "static", "static_ret") or p["early_jump"] != "none" and "D" not in p["stages"]:
@@ -563,7 +566,8 @@ assign x_rs1_bypass = x_rs1_from_xm ? xm_result : x_rdata1;
 assign x_rs2_bypass = x_rdata2;
 
 """+t[j:]
-    r("		xm_result <= dx_csr_ren ? x_csr_rdata : x_alu_result;","		// Store data can come from the instruction ahead; anything else that needs it stalls.\n		xm_result <= dx_csr_ren ? x_csr_rdata : x_rs2_hit_xm ? m_result : x_alu_result;")
+    alu = "dx_aluop == ALUOP_MULDIV ? x_muldiv_result : x_alu_result;" if p["m"] else "x_alu_result;"
+    r("		xm_result <= dx_csr_ren ? x_csr_rdata : " + alu,"		// Store data can come from the instruction ahead; anything else that needs it stalls.\n		xm_result <= dx_csr_ren ? x_csr_rdata : x_rs2_hit_xm ? m_result : " + alu)
     r("reg  [1:0]           xm_addr_align;\n","reg  [1:0]           xm_addr_align;\nreg [W_DATA-1:0] m_result;\n"); r("reg [W_DATA-1:0] m_wdata;\nreg [W_DATA-1:0] m_result;\n","reg [W_DATA-1:0] m_wdata;\n")
     i=t.index("	// Local forwarding of store data\n"); j=t.index("	// Replicate store data"); t=t[:i]+"	m_wdata = xm_result;\n"+t[j:]
     i=t.index("always @ (posedge clk or negedge rst_n) begin\n	if (!rst_n) begin\n		mw_result"); j=t.index("// A held operand loads only"); t=t[:i]+t[j:]
@@ -670,6 +674,84 @@ def monitor_text(p):
     return txt
 
 
+# Hazard3's sequential multiplier/divider in X: X starts it once its operands are ready, then stalls until the
+# result is there. A trap ahead of it stops it.
+MULDIV = """\
+// Multiply/divide
+
+wire [W_DATA-1:0] x_muldiv_result;
+
+generate
+if (1) begin: has_muldiv // the names in Hazard3's core, for zh_gen.py equiv
+wire              x_muldiv_op_rdy;
+wire              x_muldiv_result_vld;
+wire [W_DATA-1:0] x_muldiv_result_h;
+wire [W_DATA-1:0] x_muldiv_result_l;
+
+reg x_muldiv_posted;
+wire x_muldiv_kill = m_trap_enter_soon;
+wire x_muldiv_op_vld = d_aluop == ALUOP_MULDIV &&
+	!(x_muldiv_posted || x_stall_on_raw || x_muldiv_kill);
+
+always @ (posedge clk or negedge rst_n)
+	if (!rst_n)
+		x_muldiv_posted <= 1'b0;
+	else
+		x_muldiv_posted <= (x_muldiv_posted || (x_muldiv_op_vld && x_muldiv_op_rdy)) && x_stall;
+
+hazard3_muldiv_seq #(
+`include "hazard3_config_inst.vh"
+) muldiv (
+	.clk        (clk),
+	.rst_n      (rst_n),
+	.op         (d_mulop),
+	.op_vld     (x_muldiv_op_vld),
+	.op_rdy     (x_muldiv_op_rdy),
+	.op_kill    (x_muldiv_kill),
+	.op_a       (x_rs1_bypass),
+	.op_b       (x_rs2_bypass),
+	.result_h   (x_muldiv_result_h),
+	.result_l   (x_muldiv_result_l),
+	.result_vld (x_muldiv_result_vld)
+);
+
+wire x_muldiv_result_is_high =
+	d_mulop == M_OP_MULH ||
+	d_mulop == M_OP_MULHSU ||
+	d_mulop == M_OP_MULHU ||
+	d_mulop == M_OP_REM ||
+	d_mulop == M_OP_REMU;
+assign x_muldiv_result = x_muldiv_result_is_high ? x_muldiv_result_h : x_muldiv_result_l;
+assign x_stall_muldiv = x_muldiv_op_vld || !x_muldiv_result_vld;
+end
+endgenerate
+
+"""
+
+
+def muldiv(p, txt):
+    """Add multiply/divide to the three-stage core."""
+    what = "core template changed: review muldiv()"
+    txt = replace_once(txt, "wire x_stall_on_fence;\nwire x_jump_req;\n",
+                       "wire x_stall_on_fence;\nwire x_stall_muldiv;\nwire x_jump_req;\n", what)
+    txt = replace_once(txt, "	x_stall_on_fence ||\n", "	x_stall_on_fence ||\n	x_stall_muldiv ||\n", what)
+    txt = replace_once(txt, "// Branch handling\n", MULDIV + "// Branch handling\n", what)
+    return replace_once(txt, "xm_result <= d_csr_ren ? x_csr_rdata : x_alu_result;",
+                        "xm_result <= d_csr_ren ? x_csr_rdata : d_aluop == ALUOP_MULDIV ? x_muldiv_result : x_alu_result;", what)
+
+
+def muldiv_four_stage(txt):
+    """With a stage D: the operation is the instruction's funct3. An empty X holds stale control
+    signals, so only a valid instruction may start it, and a flush of X also forgets that it was started."""
+    what = "MULDIV or four_stage() changed: review muldiv_four_stage()"
+    txt = re.sub(r"\(d_mulop\)(?=,\n\t\.op_vld)", "(dx_cir[14:12])", txt)
+    txt = re.sub(r"\bd_mulop ==", "dx_cir[14:12] ==", txt)
+    txt = replace_once(txt, "wire x_muldiv_op_vld = dx_aluop", "wire x_muldiv_op_vld = dx_vld && dx_aluop", what)
+    txt = replace_once(txt, "x_muldiv_op_rdy)) && x_stall;", "x_muldiv_op_rdy)) && x_stall && !x_flush;", what)
+    assert txt.count("d_mulop") == 3 and txt.count("dx_cir[14:12]") >= 6, what  # wire, decode port
+    return txt
+
+
 def core_text(p):
     with open(os.path.join(HERE, "core_min.v.in")) as f:
         txt = f.read()
@@ -687,8 +769,12 @@ def core_text(p):
                            "wire              x_jump_misaligned = 1'b0; // compressed instructions: any even target is valid",
                            "core template changed: review core_text()")
         txt = replace_once(txt, 'the feature set of the "min" config is kept', f'the feature set of the "{p["base"]}" config is kept', "core template")
+    if p["m"]:
+        txt = muldiv(p, txt)
     if "D" in p["stages"]:
         txt = four_stage(p, txt)
+        if p["m"]:
+            txt = muldiv_four_stage(txt)
     if p["operand_hold"] == "capture":
         txt = capture(p, txt)
     if p["csr_storage"] == "lutram":

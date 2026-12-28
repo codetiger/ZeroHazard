@@ -647,7 +647,8 @@ wire x_except_counts_as_retire =
 	x_except == EXCEPT_ECALL_M ||
 	x_except == EXCEPT_ECALL_U;
 
-assign x_instr_ret = |df_cir_use@AND_NOT_M_JUMP@ && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
+// A trap squashes the instruction in X, so it doesn't retire.
+assign x_instr_ret = |df_cir_use@AND_NOT_M_JUMP@ && !m_trap_enter_vld && (x_except == EXCEPT_NONE || x_except_counts_as_retire);
 
 assign m_dphase_in_flight = xm_memop != MEMOP_NONE;
 

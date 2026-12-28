@@ -17,7 +17,8 @@ NAME is a file in gen/pipelines/ without .json. A generated core is a config of 
 Hazard3's other modules are used unchanged.
 
 Pipeline description (JSON):
-  base            feature set: "min" (RV32I), "minc" (RV32IC) or "mcu" (RV32IMC, sequential multiply/divide)
+  base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide)
+                  or "mcua" (RV32IMAC)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -151,10 +152,11 @@ def load(name):
     keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    if p["base"] not in ("min", "minc", "mcu"):
-        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc' and 'mcu')")
+    if p["base"] not in ("min", "minc", "mcu", "mcua"):
+        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc', 'mcu' and 'mcua')")
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
+    p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])
     if (p["stages"], p["decode"]) not in ((["F", "X", "M"], "X"), (["F", "D", "X", "M"], "D")):
         sys.exit(f"{name}: stages must be F, X, M with decode in X, or F, D, X, M with decode in D")
     if p["branch_resolve"] not in ("X", "M"):
@@ -171,6 +173,8 @@ def load(name):
         sys.exit(f"{name}: operand_hold = capture needs early_jump = static_ret and bypass = {CAPTURE_BYPASS}")
     if p["c"] and p["early_jump"] == "static_ret" and p["operand_hold"] != "capture":
         sys.exit(f"{name}: with compressed instructions, early_jump = static_ret needs operand_hold = capture")
+    if p["a"] and "D" in p["stages"] and p["operand_hold"] != "capture":
+        sys.exit(f"{name}: with atomics, a stage D needs operand_hold = capture")
     if p["fetch_queue"] not in ("regs", "lutram"):
         sys.exit(f"{name}: fetch_queue must be regs or lutram")
     if p["csr_storage"] not in ("regs", "lutram"):
@@ -550,7 +554,7 @@ def capture(p, txt):
     r("reg  [W_REGADDR-1:0] mw_rd;\nreg  [W_DATA-1:0]    mw_result;\n","")
     r("wire [W_REGADDR-1:0] mw_rd_nxt;\n","")
     rx(r"wire x_rs[12]_hit_mw = .*\n","",2)
-    i=t.index("wire [2:0] x_rs1_select_regs_xm_mw_starved"); j=t.index("always @ (*) begin\n	if (dx_alusrc_a)")
+    i=t.index("wire [2:0] x_rs1_select_regs_xm_mw_starved"); j=t.index("always @ (*) begin\n	if (" + ("x_amo_phase == 3'h2)" if p["a"] else "dx_alusrc_a)"))
     t=t[:i]+"""// rs1 comes from M's instruction, or from its operand register
 reg x_rs1_from_xm;
 always @ (posedge clk or negedge rst_n) begin
@@ -567,6 +571,8 @@ assign x_rs2_bypass = x_rdata2;
 
 """+t[j:]
     alu = "dx_aluop == ALUOP_MULDIV ? x_muldiv_result : x_alu_result;" if p["m"] else "x_alu_result;"
+    if p["a"]:
+        alu = "x_amo_phase == 3'h3 ? x_rs2_bypass : x_amo_phase == 3'h1 ? m_result : " + alu
     r("		xm_result <= dx_csr_ren ? x_csr_rdata : " + alu,"		// Store data can come from the instruction ahead; anything else that needs it stalls.\n		xm_result <= dx_csr_ren ? x_csr_rdata : x_rs2_hit_xm ? m_result : " + alu)
     r("reg  [1:0]           xm_addr_align;\n","reg  [1:0]           xm_addr_align;\nreg [W_DATA-1:0] m_result;\n"); r("reg [W_DATA-1:0] m_wdata;\nreg [W_DATA-1:0] m_result;\n","reg [W_DATA-1:0] m_wdata;\n")
     i=t.index("	// Local forwarding of store data\n"); j=t.index("	// Replicate store data"); t=t[:i]+"	m_wdata = xm_result;\n"+t[j:]
@@ -661,6 +667,12 @@ def monitor_text(p):
                 ("d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2)", "dx_pc + (dx_is_32bit ? 32'h4 : 32'h2)" if p["c"] else "dx_pc + 32'h4"),
                 ("|d_rs1 ? x_rs1", "|dx_rs1 ? x_rs1"), ("|d_rs2 ? x_rs2", "|dx_rs2 ? x_rs2")):
             txt = replace_once(txt, old, new, what)
+        if p["a"]:  # the word an AMO reads replaces rs2
+            txt = replace_once(txt, "|dx_rs2 ? x_rs2_bypass", "|dx_rs2 ? (x_amo_phase != 3'h0 && rvfm_amo_replaced ? rvfm_amo_rs2 : x_rs2_bypass)", what)
+            txt = ("reg [31:0] rvfm_amo_rs2;\nreg rvfm_amo_replaced; // not if it traps before the write\n"
+                   "always @ (posedge clk) begin\n	if (x_amo_phase == 3'h1) rvfm_amo_rs2 <= x_rs2_bypass;\n"
+                   "	if (!rst_n || x_amo_phase == 3'h0) rvfm_amo_replaced <= 1'b0;\n"
+                   "	else if (x_amo_phase == 3'h2 && bus_aph_ready_d && !m_trap_enter_soon) rvfm_amo_replaced <= 1'b1;\nend\n\n" + txt)
         if p["operand_hold"] == "capture":
             txt = CAPTURE_MONITOR + txt
         return txt
@@ -752,6 +764,163 @@ def muldiv_four_stage(txt):
     return txt
 
 
+# Hazard3's atomics. An AMO stays in X for two bus transfers; x_amo_phase: 0 and 1 are the read's address and data
+# phase, 2 and 3 the write's, 4 raises the exception for a bus fault or a misaligned address.
+ATOMIC_STALL = """\
+// Atomics. Exclusive accesses are not pipelined on the bus.
+wire d_memop_is_amo = d_memop == MEMOP_AMO;
+
+wire x_stall_on_exclusive_overlap =
+	(d_memop_is_amo || d_memop == MEMOP_SC_W || d_memop == MEMOP_LR_W) &&
+	(xm_memop == MEMOP_SC_W || xm_memop == MEMOP_LR_W);
+
+// AMOs are issued from X, with bubbles passing into M. Phases 0 to 3 are read/write address/data phases.
+// Phase 4 is an error: a bus fault, a misaligned address, or no exclusive access here.
+reg [2:0] x_amo_phase;
+wire x_stall_on_amo = d_memop_is_amo && !m_trap_enter_soon && (
+	x_amo_phase < 3'h3 || (x_amo_phase == 3'h3 && (!bus_dph_ready_d || !bus_dph_exokay_d || bus_dph_err_d))
+);
+
+"""
+ATOMIC_BUS = """\
+// Each phase advances only on the end of its own bus phase.
+wire x_amo_bus_phase_done = x_amo_phase[0] ? bus_dph_ready_d : bus_aph_ready_d;
+
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n) begin
+		x_amo_phase <= 3'h0;
+	end else if (d_memop_is_amo && (
+		x_amo_bus_phase_done || m_trap_enter_vld || x_unaligned_addr || x_amo_phase == 3'h4
+	)) begin
+		if (m_trap_enter_vld) begin
+			// Bail out, squash the in-progress AMO.
+			x_amo_phase <= 3'h0;
+		end else if (x_stall_on_raw || x_stall_on_exclusive_overlap || m_trap_enter_soon) begin
+			// The first address phase waits for an instruction ahead. Doesn't happen in later phases.
+			x_amo_phase <= 3'h0;
+		end else if (x_amo_phase == 3'h4) begin
+			// Clear the error once it goes through to M and raises the exception
+			if (!x_stall)
+				x_amo_phase <= 3'h0;
+		end else if (x_unaligned_addr) begin
+			x_amo_phase <= 3'h4;
+		end else if (x_amo_phase == 3'h1 && !bus_dph_exokay_d) begin
+			// This memory doesn't support exclusive accesses.
+			x_amo_phase <= 3'h4;
+		end else if ((x_amo_phase == 3'h1 || x_amo_phase == 3'h3) && bus_dph_err_d) begin
+			x_amo_phase <= 3'h4;
+		end else if (x_amo_phase == 3'h3) begin
+			x_amo_phase <= 3'h0;
+		end else begin
+			x_amo_phase <= x_amo_phase + 3'h1;
+		end
+	end
+end
+
+"""
+ATOMIC_MONITOR = """\
+// Local monitor: set by a load-reserved with a good response from the global monitor, cleared by any
+// store-conditional or AMO and on trap exit.
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n) begin
+		mw_local_exclusive_reserved <= 1'b0;
+	end else begin
+		if (!m_stall || bus_dph_err_d) begin
+			if (d_memop_is_amo) begin
+				mw_local_exclusive_reserved <= 1'b0;
+			end else if (xm_memop == MEMOP_SC_W && (bus_dph_ready_d || bus_dph_err_d)) begin
+				mw_local_exclusive_reserved <= 1'b0;
+			end else if (xm_memop == MEMOP_LR_W && bus_dph_ready_d) begin
+				mw_local_exclusive_reserved <= bus_dph_exokay_d && !bus_dph_err_d;
+			end
+		end
+		if (m_clear_excl_on_trap_exit) begin
+			mw_local_exclusive_reserved <= 1'b0;
+		end
+	end
+end
+
+"""
+# (old, new) in the three-stage core, after muldiv()
+ATOMIC_EDITS = (
+    ("wire m_generating_result = xm_memop < MEMOP_SW;\n",
+     "wire m_generating_result = xm_memop < MEMOP_SW ||\n	xm_memop == MEMOP_LR_W || xm_memop == MEMOP_SC_W; // sc.w: its success\n"),
+    ("// Loads produce their result at the end of stage M.\n", ATOMIC_STALL + "// Loads produce their result at the end of stage M.\n"),
+    ("	x_stall_on_raw ||\n	x_stall_on_fence ||\n",
+     "	x_stall_on_exclusive_overlap ||\n	x_stall_on_amo ||\n	x_stall_on_raw ||\n	x_stall_on_fence ||\n"),
+    ("	if (d_alusrc_a)\n		x_op_a = d_pc;\n",
+     "	if (x_amo_phase == 3'h2)\n		x_op_a = mw_result; // the word an AMO has read\n	else if (d_alusrc_a)\n		x_op_a = d_pc;\n"),
+    ("wire x_memop_vld = d_memop != MEMOP_NONE;\n",
+     "reg mw_local_exclusive_reserved;\n\nwire x_memop_vld = d_memop != MEMOP_NONE && !(\n"
+     "	d_memop == MEMOP_SC_W && !mw_local_exclusive_reserved ||\n"
+     "	d_memop_is_amo && x_amo_phase != 3'h0 && x_amo_phase != 3'h2\n);\n"),
+    ("	d_memop == MEMOP_SH ||\n	d_memop == MEMOP_SB;\n",
+     "	d_memop == MEMOP_SH ||\n	d_memop == MEMOP_SB ||\n	d_memop == MEMOP_SC_W ||\n	d_memop_is_amo && x_amo_phase == 3'h2;\n"),
+    ("assign bus_aph_excl_d = 1'b0;\n",
+     "assign bus_aph_excl_d = d_memop == MEMOP_LR_W || d_memop == MEMOP_SC_W || d_memop_is_amo;\n\n" + ATOMIC_BUS.rstrip("\n") + "\n"),
+    ("		x_stall_on_raw ||\n		x_unaligned_addr ||\n", "		x_stall_on_raw ||\n		x_stall_on_exclusive_overlap ||\n		x_unaligned_addr ||\n"),
+    ("		xm_delay_irq_entry_on_ls_stagex <= bus_aph_req_d && !bus_aph_ready_d ||\n",
+     "		// Also hold off on AMOs, unless the AMO is transitioning to an address phase or completing.\n"
+     "		xm_delay_irq_entry_on_ls_stagex <= bus_aph_req_d && !bus_aph_ready_d ||\n"
+     "			d_memop_is_amo && !(\n"
+     "				x_amo_phase == 3'h3 && bus_dph_ready_d && !bus_dph_err_d ||\n"
+     "				x_amo_phase == 3'h1 && bus_dph_ready_d && !bus_dph_err_d && bus_dph_exokay_d\n"
+     "			) ||\n"),
+    ("	x_unaligned_addr &&  x_memop_write                       ? EXCEPT_STORE_ALIGN    :\n",
+     "	x_unaligned_addr && (x_memop_write || d_memop_is_amo ||\n		x_amo_phase == 3'h4)                             ? EXCEPT_STORE_ALIGN    :\n"
+     "	x_amo_phase == 3'h4                                      ? EXCEPT_STORE_FAULT    :\n"),
+    ("assign m_dphase_in_flight = xm_memop != MEMOP_NONE;", "assign m_dphase_in_flight = xm_memop != MEMOP_NONE && xm_memop != MEMOP_AMO;"),
+    ("	.clear_excl_on_trap_exit    (),\n", "	.clear_excl_on_trap_exit    (m_clear_excl_on_trap_exit),\n"),
+    ("wire m_wfi_wakeup_req;\n", "wire m_wfi_wakeup_req;\nwire m_clear_excl_on_trap_exit;\n"),
+    ("				xm_memop <= MEMOP_LBU ? EXCEPT_LOAD_FAULT", "				xm_memop <= MEMOP_LBU || xm_memop == MEMOP_LR_W ? EXCEPT_LOAD_FAULT"),
+    ("	end else if (!m_stall) begin\n		xm_result <= d_csr_ren ? x_csr_rdata : ",
+     "	end else if (!m_stall && !(x_amo_phase == 3'h3 && !bus_dph_ready_d)) begin\n"
+     "		xm_result <= d_csr_ren ? x_csr_rdata : x_amo_phase == 3'h3 ? mw_result : "),
+    ("!bus_dph_ready_d && xm_except == EXCEPT_NONE;",
+     "!bus_dph_ready_d && xm_except == EXCEPT_NONE &&\n	!(xm_memop == MEMOP_SC_W && !mw_local_exclusive_reserved);"),
+    ("		{MEMOP_LW  , 2'bzz}: m_rdata_pick_sext = bus_rdata_d;\n",
+     "		{MEMOP_LW  , 2'bzz}: m_rdata_pick_sext = bus_rdata_d;\n		{MEMOP_LR_W, 2'bzz}: m_rdata_pick_sext = bus_rdata_d;\n"),
+    ("	if (xm_memop != MEMOP_NONE) begin\n		m_result = m_rdata_pick_sext;\n",
+     "	if (x_amo_phase == 3'h1) begin\n		m_result = bus_rdata_d; // keep it for the ALU\n"
+     "	end else if (xm_memop == MEMOP_SC_W) begin\n"
+     "		m_result = {31'h0, !(mw_local_exclusive_reserved && bus_dph_exokay_d)};\n"
+     "	end else if (xm_memop != MEMOP_NONE && xm_memop != MEMOP_AMO) begin\n		m_result = m_rdata_pick_sext;\n"),
+    ("// Note that exception entry prevents writeback,", ATOMIC_MONITOR + "// Note that exception entry prevents writeback,"),
+    ("	end else if (m_reg_wen_if_nonzero) begin\n		mw_result <= m_result;\n",
+     "	end else if (m_reg_wen_if_nonzero && !x_amo_phase[1]) begin\n		mw_result <= m_result; // not over the word an AMO has read\n"),
+)
+
+
+def atomics(p, txt):
+    """Add the A extension to the three-stage core."""
+    for old, new in ATOMIC_EDITS:
+        txt = replace_once(txt, old, new, "core template changed: review ATOMIC_EDITS")
+    return txt
+
+
+def atomics_capture(txt):
+    """Atomics with operand_hold = capture, which has no writeback buffer to keep the word that was read. It goes
+    to xm_result instead, and once the write's address phase is accepted, to rs2's operand register: rs2 has
+    then been used, and xm_result takes the word to write. rs1, the address, stays."""
+    what = "ATOMIC_EDITS or capture() changed: review atomics_capture()"
+    for old, new in (
+            ("		x_op_a = mw_result; // the word", "		x_op_a = xm_result; // the word"),
+            ("	end else if (!m_stall && !(x_amo_phase == 3'h3 && !bus_dph_ready_d)) begin\n",
+             "	end else if (!m_stall && !(x_amo_phase == 3'h3 && !bus_dph_ready_d) && !(x_amo_phase == 3'h2 && !bus_aph_ready_d)) begin\n"),
+            ("x_amo_phase == 3'h3 ? mw_result : ", "x_amo_phase == 3'h3 ? x_rs2_bypass : x_amo_phase == 3'h1 ? m_result : ")):
+        txt = replace_once(txt, old, new, what)
+    return txt.replace("mw_local_exclusive_reserved", "local_exclusive_reserved")
+
+
+def atomics_operands(txt):
+    """Second part of atomics_capture(), on the operand registers that capture() writes."""
+    what = "capture() changed: review atomics_operands()"
+    txt = replace_once(txt, "wire opreg_rs2_hit = m_reg_wen && xm_rd == opreg_rs2;\n",
+                       "wire opreg_rs2_hit = m_reg_wen && xm_rd == opreg_rs2 ||\n"
+                       "	x_amo_phase == 3'h2 && bus_aph_ready_d && !m_trap_enter_soon; // the word an AMO has read\n", what)
+    return txt
+
+
 def core_text(p):
     with open(os.path.join(HERE, "core_min.v.in")) as f:
         txt = f.read()
@@ -771,12 +940,16 @@ def core_text(p):
         txt = replace_once(txt, 'the feature set of the "min" config is kept', f'the feature set of the "{p["base"]}" config is kept', "core template")
     if p["m"]:
         txt = muldiv(p, txt)
+    if p["a"]:
+        txt = atomics(p, txt)
     if "D" in p["stages"]:
         txt = four_stage(p, txt)
         if p["m"]:
             txt = muldiv_four_stage(txt)
     if p["operand_hold"] == "capture":
-        txt = capture(p, txt)
+        txt = capture(p, atomics_capture(txt) if p["a"] else txt)
+        if p["a"]:
+            txt = atomics_operands(txt)
     if p["csr_storage"] == "lutram":
         x = "dx" if "D" in p["stages"] else "d"
         what = "core changed: review csr_busy"
@@ -1016,10 +1189,11 @@ def build(name):
 # Two facts about the min feature set, included into both cores through Hazard3's
 # HAZARD3_FORMAL_REGRESSION hook. Stock Hazard3 has logic for these cases and the generated core
 # leaves it out, so the two differ only in states that can't occur:
-# - without the A extension, decode never issues an atomic memop
+# - decode only issues memops of the base's extensions, so no atomic one without A
 # - without triggers, the frontend never tags an instruction with a breakpoint
 INVARIANT = """// Generated by gen/zh_gen.py
-wire zh_memop_ok = xm_memop <= MEMOP_SB || xm_memop == MEMOP_NONE;
+wire zh_memop_ok = xm_memop <= MEMOP_SB || xm_memop == MEMOP_NONE ||
+	|EXTENSION_A && (xm_memop == MEMOP_LR_W || xm_memop == MEMOP_SC_W || xm_memop == MEMOP_AMO);
 `ifdef ZH_PROVE
 initial assume (!rst_n);
 always @ (*) assert (zh_memop_ok);

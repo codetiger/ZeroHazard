@@ -1,13 +1,11 @@
 // Interrupt sweep for the ZeroHazard SoC: a timer interrupt on every cycle of a mixed piece of code.
 //
 // body.S runs loads, stores, branches, calls, returns, multiplies, divides, CSR instructions, a critical
-// section and exceptions. It is run once undisturbed, then again and again with the timer set one cycle
+// section, exceptions and, where there are any, atomics. It is run once undisturbed, then again and again with the timer set one cycle
 // later each time. Whatever the cycle, nothing the code can see may change:
 //   - the same registers and memory at the end, and the same exceptions at the same addresses;
-//   - the same number of instructions retired, plus the handler's (see miscount below);
+//   - the same number of instructions retired, plus the handler's;
 //   - no interrupt inside the critical section.
-// Hazard3's minstret also counts the instruction that a trap throws away in X, so it can be one or two too
-// high per trap. Differences that small are only reported ("miscount"), larger ones are errors.
 // Three rounds: one interrupt; one that raises a second, pending when the handler returns; and
 // interrupts that keep coming at a fixed period.
 //
@@ -25,6 +23,7 @@
 #define NDATA 8
 #define TIMER_INSNS 36           // instructions in the handler (body.S), timer interrupt
 #define SOFT_INSNS 29            // and software interrupt
+#define LRSC_INSNS 4             // in the lr/sc loop in body.S
 
 void body(uint32_t *regs, uint32_t *data);
 void irq_handler(void);
@@ -82,7 +81,7 @@ int main(void)
 	kv("cycles ", ref.cycles); kv(" instret ", ref.instret); kv(" exceptions ", ref.exc); puts_("\n");
 	for (int round = 0; round < 3; ++round)
 	{
-		uint32_t miscount = 0, taken = 0, pcs = 0, lo = -1u, hi = 0, digest = 0;
+		uint32_t taken = 0, pcs = 0, lo = -1u, hi = 0, digest = 0;
 		int runs = round == 2 ? 300 : ref.cycles + 60;
 		irq_log.soft = round == 1;
 		for (int i = 0; i < (int)sizeof(seen); ++i) seen[i] = 0;
@@ -104,8 +103,11 @@ int main(void)
 				{
 					uint32_t want = TIMER_INSNS + (round ? SOFT_INSNS : 0);
 					int32_t diff = extra - want;
-					if (diff < -3 || diff > 4) err("instructions", round, n, extra, want);
-					else if (diff) ++miscount;
+#ifdef __riscv_atomic
+					// The interrupt can make the lr/sc loop run once more.
+					if (diff == LRSC_INSNS) diff = 0;
+#endif
+					if (diff) err("instructions", round, n, extra, want);
 				}
 				uint32_t k = (pc - (uint32_t)body_start) >> 1;
 				if (k < sizeof(seen) && !seen[k]) { seen[k] = 1; ++pcs; }
@@ -118,7 +120,7 @@ int main(void)
 			digest = ((digest << 5) + digest) ^ pc ^ (latency << 24) ^ count;
 		}
 		kv("round ", round); kv(" runs ", runs); kv(" interrupts ", taken); kv(" addresses ", pcs);
-		kv(" miscount ", miscount); kv(" latency ", lo); kv(" to ", hi); kv(" digest ", digest); puts_("\n");
+		kv(" latency ", lo); kv(" to ", hi); kv(" digest ", digest); puts_("\n");
 		if (taken < (uint32_t)runs / 2) err("too few interrupts", round, 0, taken, runs);
 	}
 	asm volatile ("csrci mstatus, 8");

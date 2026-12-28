@@ -19,6 +19,8 @@ Upstream code, tools and generated files are not in git. Run these from the repo
 # Hazard3 fixes, in this order
 patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/btb_overlap_fix.diff
 patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/amo_sba_fix.diff
+patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/minstret_trap_fix.diff
+patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/amo_minmax_fix.diff
 
 # Reference simulator, and the copy with extra tracing used by flow/zh_diverge.py
 cp -R third_party/Hazard3/test/sim/rvcpp tools/rvcpp_zh

@@ -1,0 +1,13 @@
+{
+  "description": "Hazard3's own pipeline with compressed instructions, multiply/divide and atomics",
+  "base": "mcua",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

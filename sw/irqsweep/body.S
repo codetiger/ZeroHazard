@@ -155,6 +155,36 @@ crit_end:
 	c.ebreak
 	c.addi s11, 2
 #endif
+#ifdef __riscv_atomic
+	// atomics: each must take effect exactly once, whatever interrupts it. Operands from the instruction
+	// ahead and from a load, the result used at once, back to back, and a misaligned one (exception).
+	addi a5, s0, 28
+	lw a4, 0(s0)
+	amoadd.w a7, a4, (a5)
+	add s11, s11, a7
+	amoadd.w a7, s11, (a5)
+	amoxor.w a4, a7, (a5)
+	add s11, s11, a4
+	amoswap.w a4, s11, (a5)
+	amomax.w a7, a4, (a5)
+	sw a7, 4(s0)
+	amoand.w a7, s1, (a5)
+	mul a4, a7, s1
+	amoor.w a4, a4, (a5)
+	add s11, s11, a4
+	addi a7, s0, 1
+	amoadd.w a4, s1, (a7)
+	// an interrupt between the two clears the reservation, so repeat until it works
+9:	lr.w a7, (a5)
+	addi a7, a7, 5
+	sc.w a4, a7, (a5)
+	bnez a4, 9b
+	// this one has no reservation and always fails
+	sc.w a4, a7, (a5)
+	add s11, s11, a4
+	lw a4, 28(s0)
+	add s11, s11, a4
+#endif
 	fence
 	// store data and address from the instructions just ahead
 	addi a5, s0, 24

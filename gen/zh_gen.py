@@ -17,7 +17,7 @@ NAME is a file in gen/pipelines/ without .json. A generated core is a config of 
 Hazard3's other modules are used unchanged.
 
 Pipeline description (JSON):
-  base            feature set; only "min" so far
+  base            feature set: "min" (RV32I) or "minc" (RV32IC)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -151,8 +151,9 @@ def load(name):
     keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    if p["base"] != "min":
-        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min')")
+    if p["base"] not in ("min", "minc"):
+        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min' and 'minc')")
+    p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     if (p["stages"], p["decode"]) not in ((["F", "X", "M"], "X"), (["F", "D", "X", "M"], "D")):
         sys.exit(f"{name}: stages must be F, X, M with decode in X, or F, D, X, M with decode in D")
     if p["branch_resolve"] not in ("X", "M"):
@@ -165,6 +166,8 @@ def load(name):
         sys.exit(f"{name}: operand_hold must be reread, hold or capture")
     if p["operand_hold"] == "capture" and (p["early_jump"] != "static_ret" or p["bypass"] != CAPTURE_BYPASS):
         sys.exit(f"{name}: operand_hold = capture needs early_jump = static_ret and bypass = {CAPTURE_BYPASS}")
+    if p["c"] and p["early_jump"] == "static_ret" and p["operand_hold"] != "capture":
+        sys.exit(f"{name}: with compressed instructions, early_jump = static_ret needs operand_hold = capture")
     if p["fetch_queue"] not in ("regs", "lutram"):
         sys.exit(f"{name}: fetch_queue must be regs or lutram")
     if p["csr_storage"] not in ("regs", "lutram"):
@@ -397,6 +400,20 @@ end
 """
 
 
+# With compressed instructions any even address is a valid target, and the instruction after a branch
+# may be two bytes on. Decode and the register numbers need nothing: the frontend expands compressed
+# instructions before D. (old, new) in EARLY_JUMP, after EARLY_RET:
+EARLY_C = {
+    "static": (
+        (" && !(d_is_jal ? fd_cir[21] : fd_cir[8]) &&", " &&"),),
+    "static_ret": (
+        ("(d_is_jal && !fd_cir[21] || d_is_backbr && !fd_cir[8] || d_is_ret && !d_ra[1])",
+         "(d_is_jal || d_is_backbr || d_is_ret)"),)}
+EARLY_C_ALL = (
+    ("// branch. Not for a target that isn't word-aligned: X raises that exception.\n", "// branch.\n"),
+    ("d_jumped ? 32'd4 : d_addr_offs", "!d_jumped ? d_addr_offs : fd_cir_is_32bit ? 32'd4 : 32'd2"))
+
+
 def four_stage(p, txt):
     """Three-stage core -> F, D, X, M (see the module doc)."""
     early = p["early_jump"] != "none"
@@ -413,7 +430,7 @@ def four_stage(p, txt):
     x = re.sub(r"\bfd_cir\b", "dx_cir", x)
     x = re.sub(r"\bf_(rs[12])_(coarse|fine)\b", r"d_\1_raw", x)
     x = replace_once(x, "|df_cir_use", "dx_vld && !x_stall", what)
-    x = replace_once(x, "df_cir_use == 2'd2", "1'b1 /* no C extension */", what)
+    x = replace_once(x, "df_cir_use == 2'd2", "dx_is_32bit" if p["c"] else "1'b1 /* no C extension */", what)
     x = replace_once(x, "assign x_jump_req = x_jump_req_unchecked && !x_jump_misaligned;",
                      "assign x_jump_req = x_jump_req_unchecked && !x_jump_misaligned && !x_jump_done;", what)
     if early:
@@ -425,6 +442,10 @@ def four_stage(p, txt):
     if p["early_jump"] == "static_ret":
         for old, new in EARLY_RET:
             early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
+    if early and p["c"]:
+        for old, new in EARLY_C[p["early_jump"]] + EARLY_C_ALL:
+            early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
+    if p["early_jump"] == "static_ret":
         x = replace_once(x, "`ifdef RISCV_FORMAL\n", RA_COPY + "`ifdef RISCV_FORMAL\n", what)
         x = replace_once(x, "reg  [W_REGADDR-1:0] xm_rd;\n", "", what)
         early_jump = "reg  [W_REGADDR-1:0] xm_rd;\n" + early_jump
@@ -440,10 +461,10 @@ def four_stage(p, txt):
 
 reg  dx_vld;
 reg  [31:0] dx_cir;
-{regs}
+{"reg  dx_is_32bit;" + chr(10) if p["c"] else ""}{regs}
 assign x_hold = dx_vld && x_stall;
 
-// Register numbers for the register file and the bypass selects (no C extension)
+// Register numbers for the register file and the bypass selects ({'fd_cir is expanded' if p['c'] else 'no C extension'})
 wire [W_REGADDR-1:0] d_rs1_raw = fd_cir[19:15];
 wire [W_REGADDR-1:0] d_rs2_raw = fd_cir[24:20];
 
@@ -478,7 +499,7 @@ end
 always @ (posedge clk) begin
 	if (!x_hold) begin
 		dx_cir <= fd_cir;
-{"".join(f"{chr(9)*2}{dx(n)} <= {value(n)};{chr(10)}" for n in DX_REGS if n not in ctrl)}	end
+{chr(9) * 2 + "dx_is_32bit <= fd_cir_is_32bit;" + chr(10) if p["c"] else ""}{"".join(f"{chr(9)*2}{dx(n)} <= {value(n)};{chr(10)}" for n in DX_REGS if n not in ctrl)}	end
 end
 
 // ----------------------------------------------------------------------------
@@ -489,7 +510,7 @@ end
     return head + stage + mark + x
 
 
-def capture(txt):
+def capture(p, txt):
     """operand_hold "capture", applied to a four-stage core (see the module doc)."""
     t = txt
     what = "four-stage core changed: review capture()"
@@ -572,10 +593,16 @@ end
     r("reg  [W_ADDR-1:0] d_ra; // copy of x1, for returns", "reg  d_ra_misaligned; // copy of x1's bit 1, for returns\n"
       "reg  [W_DATA-1:0] regs [0:EXTENSION_E ? 15 : 31];\nwire [W_DATA-1:0] d_rs1_rdata = regs[d_rs1_raw];")
     r("reg [W_DATA-1:0] regs [0:EXTENSION_E ? 15 : 31];\n\n", "")
-    r("d_is_ret && !d_ra[1]", "d_is_ret && !d_ra_misaligned")
+    if not p["c"]:
+        r("d_is_ret && !d_ra[1]", "d_is_ret && !d_ra_misaligned")
     r("{d_ra[W_ADDR-1:1], 1'b0}", "{d_rs1_rdata[W_ADDR-1:1], 1'b0}")
     r("d_ra <= {{W_ADDR-2{1'b0}}, 2'b10};", "d_ra_misaligned <= 1'b1;")
     r("		d_ra <= m_result;", "		d_ra_misaligned <= m_result[1];")
+    if p["c"]:  # every return target is aligned, so no copy of x1 at all
+        r("reg  d_ra_misaligned; // copy of x1's bit 1, for returns\n", "")
+        i = t.index("always @ (posedge clk or negedge rst_n) begin\n	if (!rst_n)\n		d_ra_misaligned")
+        t = t[:i] + t[t.index("`ifdef RISCV_FORMAL\n", i):]
+        assert "d_ra_mis" not in t, what
     r("m_result : regs[d_rs1_raw]", "m_result : d_rs1_rdata")
     assert not re.search(r"\bmw_|dx_imm\b(?!;| <=)", t), what
     return t
@@ -618,7 +645,7 @@ def monitor_text(p):
                  f"\t\trvfm_x_early <= {'d_jumped' if early else chr(49) + chr(39) + 'b0'};\n"
                  f"\t\trvfm_x_early_target <= {'d_jump_target' if early else '32' + chr(39) + 'd0'};\n\tend\nend"),
                 ("rvfm_m_valid <= |df_cir_use &&", "rvfm_m_valid <= dx_vld &&"),
-                ("{fd_cir_raw[31:16] & {16{df_cir_use[1]}}, fd_cir_raw[15:0]}", "rvfm_x_raw"),
+                ("{fd_cir_raw[31:16] & {16{df_cir_use[1]}}, fd_cir_raw[15:0]}", "{rvfm_x_raw[31:16] & {16{dx_is_32bit}}, rvfm_x_raw[15:0]}" if p["c"] else "rvfm_x_raw"),
                 ("	if (d_rd != 5'h0)", "	if (dx_rd != 5'h0)"),
                 ("	d_starved ||\n", "	!dx_vld ||\n"),
                 ("end else if (f_jump_now && !(m_trap", "end else if (f_jump_now && x_jump_req && !(m_trap"),
@@ -627,7 +654,7 @@ def monitor_text(p):
                 ("x_branch_was_predicted && (d_branchcond == BCOND_ZERO || d_branchcond == BCOND_NZERO) ?\n"
                  "				                    d_btb_target_addr        :",
                  "rvfm_x_early      ? rvfm_x_early_target      :"),
-                ("d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2)", "dx_pc + 32'h4"),
+                ("d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2)", "dx_pc + (dx_is_32bit ? 32'h4 : 32'h2)" if p["c"] else "dx_pc + 32'h4"),
                 ("|d_rs1 ? x_rs1", "|dx_rs1 ? x_rs1"), ("|d_rs2 ? x_rs2", "|dx_rs2 ? x_rs2")):
             txt = replace_once(txt, old, new, what)
         if p["operand_hold"] == "capture":
@@ -644,7 +671,7 @@ def monitor_text(p):
 
 
 def core_text(p):
-    with open(os.path.join(HERE, f"core_{p['base']}.v.in")) as f:
+    with open(os.path.join(HERE, "core_min.v.in")) as f:
         txt = f.read()
     slots = dict(NAME=p["name"], RAW_STALL=raw_stall(p), BYPASS=bypass(p), STORE_DATA=store_data(p),
                  REGFILE=regfile(p), RDATA="reg " if p["operand_hold"] != "reread" else "wire",
@@ -655,10 +682,15 @@ def core_text(p):
         if n != 1 and not (slot in ("OR_M_JUMP", "RDATA") and n > 1):
             sys.exit(f"template: {n} of @{slot}@")
         txt = txt.replace(f"@{slot}@", val)
+    if p["c"]:
+        txt = replace_once(txt, "wire              x_jump_misaligned = x_addr_sum[1];",
+                           "wire              x_jump_misaligned = 1'b0; // compressed instructions: any even target is valid",
+                           "core template changed: review core_text()")
+        txt = replace_once(txt, 'the feature set of the "min" config is kept', f'the feature set of the "{p["base"]}" config is kept', "core template")
     if "D" in p["stages"]:
         txt = four_stage(p, txt)
     if p["operand_hold"] == "capture":
-        txt = capture(txt)
+        txt = capture(p, txt)
     if p["csr_storage"] == "lutram":
         x = "dx" if "D" in p["stages"] else "d"
         what = "core changed: review csr_busy"

@@ -2,7 +2,7 @@
 
 ZeroHazard aims to tune the pipeline of [Hazard3](https://github.com/Wren6991/Hazard3), a 3-stage RISC-V core. A search tool will pick the stage cuts, the forwarding paths and the stage that resolves branches, then generate a drop-in replacement for Hazard3's pipeline control logic. The target is more CoreMark/s per LUT and flip-flop on the Sipeed Tang Nano 20K (Gowin GW2AR-18).
 
-**Status:** the generator (`gen/zh_gen.py`) works for the `min` config. Its best design so far, `four_cap_qc`, has four stages and is about 5% faster than stock Hazard3 on CoreMark (clock speed and cycle count together) in 8% less area. The area saving comes from keeping counters and queued instructions in LUT RAM, which would shrink stock too. The larger configs and the search do not exist yet.
+**Status:** the generator (`gen/zh_gen.py`) works for the `min` config (RV32I) and with compressed instructions added (`minc`). Its best design so far, `four_cap_qc`, has four stages and is about 5% faster than stock Hazard3 on CoreMark (clock speed and cycle count together) in 8% less area. The area saving comes from keeping counters and queued instructions in LUT RAM, which would shrink stock too. With compressed instructions the same design is about 15% faster than Hazard3 on CoreMark in 8% less area; that version has not run on the board yet. The larger configs and the search do not exist yet.
 
 ## Baseline
 

@@ -65,6 +65,9 @@ MIN = dict(
     MTVEC_WMASK="32'hfffffffd",
 )
 
+# Minimal plus compressed instructions: the first step from min to full (gen/zh_gen.py).
+MINC = dict(MIN, EXTENSION_C=1)
+
 # MCU: RV32IMC, Hazard3 default (sequential) multiply/divide.
 MCU = dict(MIN, EXTENSION_M=1, EXTENSION_C=1)
 
@@ -91,15 +94,16 @@ FULL = dict(
     FAST_BRANCHCMP=1, BRANCH_PREDICTOR=1,
 )
 
-CONFIGS = {"min": MIN, "mcu": MCU, "full": FULL}
+CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "full": FULL}
 
 # GCC -march for each config's binaries (same binaries on every core).
-# min and mcu list zifencei only so GCC finds a multilib (the toolchain has none for
-# rv32i_zicsr or rv32imc_zicsr). Those cores don't implement it (EXTENSION_ZIFENCEI=0:
+# min, minc and mcu list zifencei only so GCC finds a multilib (the toolchain has none for
+# rv32i_zicsr or rv32imc_zicsr; minc links the rv32i one). Those cores don't implement it (EXTENSION_ZIFENCEI=0:
 # fence.i traps as illegal). GCC emits no fence.i from C, and zh_bench.py build rejects
 # any binary for a core without Zifencei that contains one.
 MARCH = {
     "min": "rv32i_zicsr_zifencei",
+    "minc": "rv32ic_zicsr_zifencei",
     "mcu": "rv32imc_zicsr_zifencei",
     "full": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
 }

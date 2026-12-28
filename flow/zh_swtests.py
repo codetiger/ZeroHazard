@@ -182,7 +182,7 @@ def run_one(test, cfg, march, out, big=False):
     subprocess.run([sys.executable, BIN2HEX, binf, hexf, str(BIG_KIB if big else 64)], check=True)
     exe = os.path.join(ROOT, "soc", "sim", "build", f"{cfg}_b{CLKS_PER_BIT}" + ("_ram16" if big else ""), "Vzh_soc")
     try:
-        r = subprocess.run([exe, f"+bin={hexf}", f"+cycles={MAX_CYCLES}"], capture_output=True, text=True,
+        r = subprocess.run([exe, f"+bin={hexf}", f"+cycles={MAX_CYCLES}"], capture_output=True, text=True, errors="replace",
                            timeout=120)
     except subprocess.TimeoutExpired:
         return dict(test=test, result="TIMEOUT", detail="wall clock")

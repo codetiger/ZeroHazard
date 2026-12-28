@@ -211,6 +211,9 @@ def groups(cfg):
     if e("ZCMP"):
         up = open(os.path.join(H3RF, "riscv-formal", "cores", "hazard3", "checks_zcmp.cfg")).read()
         out["checks_zcmp"] = up.replace("isa rv32imc", f"isa {isa}")
+        if e("A") and zh_flow.generated_core(cfg):  # A stays on, as above
+            assert up.count("`define ISA_ZCMP\n") == 1
+            out["checks_zcmp"] = out["checks_zcmp"].replace("`define ISA_ZCMP\n", "`define ISA_ZCMP\n`define ISA_A\n")
     return out
 
 

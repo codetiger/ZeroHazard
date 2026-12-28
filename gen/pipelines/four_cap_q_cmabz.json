@@ -1,0 +1,16 @@
+{
+  "description": "As four_cap_q, with compressed instructions, multiply/divide, atomics, bit manipulation and Zcb/Zcmp",
+  "base": "mcuz",
+  "stages": ["F", "D", "X", "M"],
+  "decode": "D",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "operand_hold": "capture",
+  "early_jump": "static_ret",
+  "fetch_queue": "lutram",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["W"],
+    "store_data": ["W"]
+  }
+}

@@ -77,6 +77,9 @@ MCUA = dict(MCU, EXTENSION_A=1)
 # MCUA plus standard bit manipulation: the next step from mcua to full (gen/zh_gen.py).
 MCUB = dict(MCUA, EXTENSION_ZBA=1, EXTENSION_ZBB=1, EXTENSION_ZBS=1, EXTENSION_ZBKB=1)
 
+# MCUB plus Zcb and Zcmp (push/pop): the next step from mcub to full (gen/zh_gen.py).
+MCUZ = dict(MCUB, EXTENSION_ZCB=1, EXTENSION_ZCMP=1)
+
 # Full: RP2350 (datasheet Table 387).
 FULL = dict(
     MIN,
@@ -100,7 +103,7 @@ FULL = dict(
     FAST_BRANCHCMP=1, BRANCH_PREDICTOR=1,
 )
 
-CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "full": FULL}
+CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "mcuz": MCUZ, "full": FULL}
 
 # GCC -march for each config's binaries (same binaries on every core).
 # All but full list zifencei only so GCC finds a multilib (the toolchain has none for
@@ -113,6 +116,7 @@ MARCH = {
     "mcu": "rv32imc_zicsr_zifencei",
     "mcua": "rv32imac_zicsr_zifencei",
     "mcub": "rv32imac_zicsr_zifencei_zba_zbb_zbkb_zbs",
+    "mcuz": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "full": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
 }
 

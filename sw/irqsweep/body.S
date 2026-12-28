@@ -201,6 +201,90 @@ crit_end:
 	lw a4, 0(a7)
 	pack s11, a4, s11
 #endif
+#ifdef __riscv_zcb
+	lw a4, 0(s0)
+	c.sb a4, 1(s0)
+	c.lbu a5, 1(s0)
+	c.not a5
+	c.sh a5, 2(s0)
+	c.lh a4, 2(s0)
+	c.lhu a5, 2(s0)
+	c.mul a5, a4
+	c.zext.b a4
+	c.sext.b a5
+	c.zext.h a5
+	c.sext.h a4
+	add s11, s11, a4
+	add s11, s11, a5
+#endif
+#ifdef __riscv_zcmp
+	// push, pop and return: an interrupt may restart an instruction, but its effect must be the same. The
+	// functions are inside the checked range, so that the instruction count is checked in them too.
+	jal zc_all
+	add s11, s11, s1
+	jal zc_ra
+	li a0, 5
+	jal zc_zero
+	add s11, s11, a0
+	la a7, zc_mid
+	jalr a7
+	jal zc_branch
+	// double moves, operands from the instructions ahead, results used at once
+	addi a0, s11, 3
+	lw a1, 0(s0)
+	cm.mvsa01 s3, s4
+	add s11, s11, s4
+	xor s3, s3, s11
+	mv s6, s11
+	cm.mva01s s3, s6
+	add s11, a0, a1
+	cm.mvsa01 s5, s6
+	cm.mva01s s6, s5
+	add s11, s11, a0
+	j zc_end
+zc_all:
+	// store data from the instruction ahead; everything saved is overwritten, then loaded back
+	addi s1, s1, 1
+	cm.push {ra, s0-s11}, -112
+	li s1, 1
+	li s2, 2
+	li s5, 5
+	li s10, 10
+	li s11, 11
+	lw a4, 108(sp) // s11
+	sw a4, 4(s0)
+	cm.popret {ra, s0-s11}, 112
+zc_ra:	// ra is loaded right before the return
+	cm.push {ra}, -16
+	cm.popret {ra}, 16
+	addi s11, s11, 1000
+	.balign 4
+	c.nop
+zc_zero:
+	cm.push {ra, s0-s2}, -32
+	mul s2, s1, s2
+	cm.popretz {ra, s0-s2}, 32
+	.balign 4
+zc_mid:	// pop without return: the last register and sp used at once. Then the return, not word-aligned
+	cm.push {ra, s0-s1}, -48
+	li s1, 0
+	cm.pop {ra, s0-s1}, 48
+	add s11, s11, s1
+	cm.push {ra, s0}, -16
+	lw a4, 12(sp) // s0
+	cm.popret {ra, s0}, 16
+	c.addi s11, 1
+zc_branch: // the return behind branches not taken and taken, and after a call
+	cm.push {ra, s0-s3}, -32
+	beq s1, zero, 1f
+	jal zc_ra
+	lw a4, 0(s0)
+	beqz zero, 1f
+	cm.popret {ra, s0-s3}, 32
+1:	bne a4, a4, 1b
+	cm.popret {ra, s0-s3}, 32
+zc_end:
+#endif
 	fence
 	// store data and address from the instructions just ahead
 	addi a5, s0, 24

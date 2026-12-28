@@ -18,7 +18,8 @@ Hazard3's other modules are used unchanged.
 
 Pipeline description (JSON):
   base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide),
-                  "mcua" (RV32IMAC) or "mcub" (mcua plus Zba, Zbb, Zbs, Zbkb: only the ALU differs)
+                  "mcua" (RV32IMAC), "mcub" (mcua plus Zba, Zbb, Zbs, Zbkb: only the ALU differs)
+                  or "mcuz" (mcub plus Zcb and Zcmp; below)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -88,6 +89,14 @@ it; "W" in bypass then means this path. The immediate shares rs2's operand regis
 take their return address from X's PC alone, so interrupts wait one cycle after a flush. An early
 return takes its target from the register file's rs1 port instead of a copy of x1.
 
+Zcmp (base "mcuz"): the frontend turns a push, pop or double move into up to 16 micro-ops, which pass
+through the pipeline like instructions. All but the last keep the PC, don't count as retired and report
+their own address if they raise an exception. The last ones (from the return on, or the stack pointer's
+update) are atomic: an interrupt waits while X holds one. Any earlier interrupt restarts the instruction.
+The return in cm.popret comes before the stack pointer's update, which stays in decode's stage while the
+frontend is redirected (the CIR lock). A jump from X would flush that update, so with a stage D the return
+waits in D, with bubbles going to X, until D has sent its jump (d_ret_wait).
+
 fetch_queue "lutram": the two-entry fetch queue keeps its instructions in LUT RAM, with a one-bit read
 and write pointer, instead of shifting them through registers. The valid and error bits stay in
 registers, so the fetch unit behaves the same in every cycle ("queue" proves it). It is Hazard3's
@@ -141,6 +150,9 @@ STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
 
 
+BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz")
+
+
 def load(name):
     with open(os.path.join(PIPES, name + ".json")) as f:
         p = json.load(f)
@@ -152,11 +164,12 @@ def load(name):
     keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    if p["base"] not in ("min", "minc", "mcu", "mcua", "mcub"):
-        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc', 'mcu', 'mcua' and 'mcub')")
+    if p["base"] not in BASES:
+        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only {', '.join(BASES)})")
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
     p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])
+    p["zcmp"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_ZCMP"])
     if (p["stages"], p["decode"]) not in ((["F", "X", "M"], "X"), (["F", "D", "X", "M"], "D")):
         sys.exit(f"{name}: stages must be F, X, M with decode in X, or F, D, X, M with decode in D")
     if p["branch_resolve"] not in ("X", "M"):
@@ -175,6 +188,8 @@ def load(name):
         sys.exit(f"{name}: with compressed instructions, early_jump = static_ret needs operand_hold = capture")
     if p["a"] and "D" in p["stages"] and p["operand_hold"] != "capture":
         sys.exit(f"{name}: with atomics, a stage D needs operand_hold = capture")
+    if p["zcmp"] and "D" in p["stages"] and p["early_jump"] != "static_ret":
+        sys.exit(f"{name}: with Zcmp, a stage D needs early_jump = static_ret (see 'Zcmp' in zh_gen.py)")
     if p["fetch_queue"] not in ("regs", "lutram"):
         sys.exit(f"{name}: fetch_queue must be regs or lutram")
     if p["csr_storage"] not in ("regs", "lutram"):
@@ -421,8 +436,27 @@ EARLY_C_ALL = (
     ("d_jumped ? 32'd4 : d_addr_offs", "!d_jumped ? d_addr_offs : fd_cir_is_32bit ? 32'd4 : 32'd2"))
 
 
+# Zcmp: (old, new) in EARLY_JUMP, after EARLY_C. A bus error in the halfword behind the return is not the return's.
+EARLY_ZCMP = (
+    ("!d_starved && ~|fd_cir_err &&", "!d_starved && !fd_cir_err[0] && !(fd_cir_is_32bit && fd_cir_err[1]) &&"),
+    ("wire d_jumped = d_jump_done || d_jump_req && f_jump_rdy;\n",
+     "wire d_jumped = d_jump_done || d_jump_req && f_jump_rdy;\n\n"
+     "// The return in cm.popret and cm.popretz leaves D only after its jump: one from X would flush the stack\n"
+     "// pointer's update behind it.\n"
+     "assign d_ret_wait = fd_cir_uop_nonfinal && !fd_cir_uop_no_pc_update && !d_jumped;\n"))
+# Decode outputs registered into X only with Zcmp, as DX_REGS
+DX_ZCMP = dict(d_no_pc_increment=("1", None), d_uninterruptible=("1", "1'b0"))
+
+
+def zcmp(p, txt):
+    """Let the three-stage core use decode's micro-op signals."""
+    return replace_once(txt, "			xm_no_pc_increment <= 1'b0;", "			xm_no_pc_increment <= d_no_pc_increment;",
+                        "core template changed: review zcmp()")
+
+
 def four_stage(p, txt):
     """Three-stage core -> F, D, X, M (see the module doc)."""
+    dx_regs = {**DX_REGS, **(DX_ZCMP if p["zcmp"] else {})}
     early = p["early_jump"] != "none"
     early_jump = EARLY_JUMP
     what = "core template changed: review four_stage()"
@@ -430,13 +464,13 @@ def four_stage(p, txt):
     head, x = replace_once(txt, mark, "\0", what).split("\0")
     # Exceptions return to the oldest instruction after M: X's, or with X empty, decode's PC.
     x = replace_once(x, "assign m_exception_return_addr = d_pc -", "assign m_exception_return_addr = (dx_vld ? dx_pc : @D_PC@) -", what)
-    for name in DX_REGS:
+    for name in dx_regs:
         x = re.sub(rf"\b{name}\b", dx(name), x)
     x = x.replace("@D_PC@", "d_pc")
     x = re.sub(r"\bd_starved\b", "!dx_vld", x)
     x = re.sub(r"\bfd_cir\b", "dx_cir", x)
     x = re.sub(r"\bf_(rs[12])_(coarse|fine)\b", r"d_\1_raw", x)
-    x = replace_once(x, "|df_cir_use", "dx_vld && !x_stall", what)
+    x = replace_once(x, "|df_cir_use", "dx_vld && !x_stall" + (" && !dx_no_pc_increment" if p["zcmp"] else ""), what)
     x = replace_once(x, "df_cir_use == 2'd2", "dx_is_32bit" if p["c"] else "1'b1 /* no C extension */", what)
     x = replace_once(x, "assign x_jump_req = x_jump_req_unchecked && !x_jump_misaligned;",
                      "assign x_jump_req = x_jump_req_unchecked && !x_jump_misaligned && !x_jump_done;", what)
@@ -452,17 +486,21 @@ def four_stage(p, txt):
     if early and p["c"]:
         for old, new in EARLY_C[p["early_jump"]] + EARLY_C_ALL:
             early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
+    if p["zcmp"]:
+        for old, new in EARLY_ZCMP:
+            early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
+        head = replace_once(head, "wire x_stall;\n", "wire x_stall;\nwire d_ret_wait; // D keeps a micro-op return until its jump is out\n", what)
     if p["early_jump"] == "static_ret":
         x = replace_once(x, "`ifdef RISCV_FORMAL\n", RA_COPY + "`ifdef RISCV_FORMAL\n", what)
         x = replace_once(x, "reg  [W_REGADDR-1:0] xm_rd;\n", "", what)
         early_jump = "reg  [W_REGADDR-1:0] xm_rd;\n" + early_jump
-    head = replace_once(head, ".x_stall                 (x_stall),", ".x_stall                 (x_hold),", what)
+    head = replace_once(head, ".x_stall                 (x_stall),", f".x_stall                 (x_hold{' || d_ret_wait' if p['zcmp'] else ''}),", what)
     head = replace_once(head, "wire x_stall;\n", "wire x_stall;\nwire x_hold; // X holds an instruction and can't take D's\n", what)
 
     def value(name):
         return name + "_x" if early and name in ("d_branchcond", "d_addr_offs") else name
-    ctrl = {n: b for n, (_, b) in DX_REGS.items() if b}
-    regs = "".join(f"reg  {'' if w == '1' else f'[{w}-1:0] '}{dx(n)};\n" for n, (w, _) in DX_REGS.items())
+    ctrl = {n: b for n, (_, b) in dx_regs.items() if b}
+    regs = "".join(f"reg  {'' if w == '1' else f'[{w}-1:0] '}{dx(n)};\n" for n, (w, _) in dx_regs.items())
     regs = regs.replace("[3-1:0]", "[2:0]").replace("[7-1:0]", "[6:0]").replace("[2-1:0]", "[1:0]")
     stage = f"""// Pipeline registers between D (decode, register file read) and X
 
@@ -495,7 +533,7 @@ end
 	if (!rst_n) begin
 		dx_vld <= 1'b0;
 {"".join(f"{chr(9)*2}{dx(n)} <= {b};{chr(10)}" for n, b in ctrl.items())}	end else if (x_flush || !x_hold) begin
-		if (d_starved || d_flush) begin
+		if (d_starved || d_flush{' || d_ret_wait' if p['zcmp'] else ''}) begin
 			dx_vld <= 1'b0;
 {"".join(f"{chr(9)*3}{dx(n)} <= {b};{chr(10)}" for n, b in ctrl.items())}		end else begin
 			dx_vld <= 1'b1;
@@ -506,7 +544,7 @@ end
 always @ (posedge clk) begin
 	if (!x_hold) begin
 		dx_cir <= fd_cir;
-{chr(9) * 2 + "dx_is_32bit <= fd_cir_is_32bit;" + chr(10) if p["c"] else ""}{"".join(f"{chr(9)*2}{dx(n)} <= {value(n)};{chr(10)}" for n in DX_REGS if n not in ctrl)}	end
+{chr(9) * 2 + "dx_is_32bit <= fd_cir_is_32bit;" + chr(10) if p["c"] else ""}{"".join(f"{chr(9)*2}{dx(n)} <= {value(n)};{chr(10)}" for n in dx_regs if n not in ctrl)}	end
 end
 
 // ----------------------------------------------------------------------------
@@ -545,7 +583,8 @@ def capture(p, txt):
     # One PC for exceptions. With X empty, dx_pc follows decode's PC a cycle late. That only matters after a
     # flush: otherwise decode's PC doesn't change while X is empty, and only an interrupt can come that early.
     r("(dx_vld ? dx_pc : d_pc) - (","dx_pc - (")
-    r("(m_delay_irq_entry || d_uninterruptible)","(m_delay_irq_entry || d_uninterruptible || d_flushed)")
+    un = "dx_uninterruptible" if p["zcmp"] else "d_uninterruptible"
+    r(f"(m_delay_irq_entry || {un})",f"(m_delay_irq_entry || {un} || d_flushed)")
     r("reg x_jump_done;\n","// The cycle after a flush, dx_pc isn't the next instruction's PC yet: no interrupts.\nreg d_flushed;\nalways @ (posedge clk or negedge rst_n) begin\n	if (!rst_n)\n		d_flushed <= 1'b1;\n	else\n		d_flushed <= d_flush;\nend\n\nreg x_jump_done;\n")
 
     # No writeback buffer: operand registers and xm_result take M's result as it is written.
@@ -667,6 +706,17 @@ def monitor_text(p):
                 ("d_pc + (fd_cir_raw[1:0] == 2'b11 ? 32'h4 : 32'h2)", "dx_pc + (dx_is_32bit ? 32'h4 : 32'h2)" if p["c"] else "dx_pc + 32'h4"),
                 ("|d_rs1 ? x_rs1", "|dx_rs1 ? x_rs1"), ("|d_rs2 ? x_rs2", "|dx_rs2 ? x_rs2")):
             txt = replace_once(txt, old, new, what)
+        if p["zcmp"]:  # only the last micro-op retires; its next PC is where the return went
+            for old, new in (
+                    ("rvfm_m_valid <= dx_vld &&", "rvfm_m_valid <= dx_vld && !dx_no_pc_increment &&"),
+                    ("	fd_cir_uop_nonfinal ||\n", "	dx_no_pc_increment ||\n"),
+                    ("if (!(fd_cir_is_uop && fd_cir_uop_atomic)) begin", "if (!dx_uninterruptible) begin"),
+                    ("(x_stall || (fd_cir_is_uop && fd_cir_uop_nonfinal))", "x_stall"),
+                    ("!x_stall && !(fd_cir_is_uop && fd_cir_uop_nonfinal)", "!x_stall"),
+                    ("		rvfm_x_early <= d_jumped;\n		rvfm_x_early_target <= d_jump_target;\n",
+                     "		if (!(d_uninterruptible && !d_no_pc_increment)) begin // the last micro-op keeps the return's\n"
+                     "			rvfm_x_early <= d_jumped;\n			rvfm_x_early_target <= d_jump_target;\n		end\n")):
+                txt = replace_once(txt, old, new, what)
         if p["a"]:  # the word an AMO reads replaces rs2
             txt = replace_once(txt, "|dx_rs2 ? x_rs2_bypass", "|dx_rs2 ? (x_amo_phase != 3'h0 && rvfm_amo_replaced ? rvfm_amo_rs2 : x_rs2_bypass)", what)
             txt = ("reg [31:0] rvfm_amo_rs2;\nreg rvfm_amo_replaced; // not if it traps before the write\n"
@@ -942,6 +992,8 @@ def core_text(p):
         txt = muldiv(p, txt)
     if p["a"]:
         txt = atomics(p, txt)
+    if p["zcmp"]:
+        txt = zcmp(p, txt)
     if "D" in p["stages"]:
         txt = four_stage(p, txt)
         if p["m"]:

@@ -15,7 +15,7 @@ The design has four stages. Speed is the median clock of 30 place-and-route runs
 
 ## Baseline
 
-I measured stock Hazard3 using GCC 16.1.0 at `-O2`. The `full` build includes two bug fixes from `flow/hazard3_patch/`; the bugs do not affect `min` or `mcu`. At these clocks, the benchmark results and cycle counts on the board match simulation.
+I measured stock Hazard3 using GCC 16.1.0 at `-O2`. The `full` build includes the branch predictor and atomics fixes from [my fork](https://github.com/codetiger/Hazard3/tree/zerohazard); those bugs do not affect `min` or `mcu`. At these clocks, the benchmark results and cycle counts on the board match simulation.
 
 | Config | ISA | CoreMark/MHz | Board clock |
 |---|---|---|---|

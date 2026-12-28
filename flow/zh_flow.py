@@ -116,7 +116,7 @@ def versions(config=None):
         except Exception as e:  # noqa: BLE001
             return f"unavailable: {e}"
     h3 = subprocess.run(["git", "-C", H3, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    # Local Hazard3 fixes (flow/hazard3_patch) are applied to the working tree, so record what differs.
+    # Hazard3 is a submodule with our fixes committed. Record anything uncommitted, too.
     import hashlib
     diff = subprocess.run(["git", "-C", H3, "diff", "HEAD", "--", "hdl"], capture_output=True).stdout
     changed = subprocess.run(["git", "-C", H3, "diff", "--name-only", "HEAD", "--", "hdl"],

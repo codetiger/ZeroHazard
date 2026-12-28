@@ -2,11 +2,20 @@
 
 Upstream code, tools and generated files are not in git. Run these from the repo root to recreate them.
 
+## Hazard3
+
+`third_party/Hazard3` is a submodule: the `zerohazard` branch of [my fork](https://github.com/codetiger/Hazard3/tree/zerohazard), which is upstream commit `8af9929` plus one commit per fix. The fork's `stable` branch is upstream, unchanged.
+
+```sh
+git submodule update --init --recursive third_party/Hazard3
+```
+
+To change Hazard3, commit and push on `zerohazard`, then commit the new submodule version here.
+
 ## Upstream sources
 
 | Path | Source | Commit |
 |---|---|---|
-| `third_party/Hazard3` (with submodules) | https://github.com/Wren6991/Hazard3 | `8af992930f71a69b0e06c38734c1094f41a05ca0` |
 | `third_party/bench/tacle-bench` | https://github.com/tacle/tacle-bench | `c6a0d73e47bbd2bc86e34637156fb26dd4d5cf08` |
 | `third_party/bench/polybench` | https://github.com/MatthiasJReisinger/PolyBenchC-4.2.1 | `3e872547cef7e5c9909422ef1e6af03cf4e56072` |
 | `third_party/bench/mibench` | https://github.com/embecosm/mibench | `0f3cbcf6b3d589a2b0753cfb9289ddf40b6b9ed8` |
@@ -16,12 +25,6 @@ Upstream code, tools and generated files are not in git. Run these from the repo
 ## Files derived from them
 
 ```sh
-# Hazard3 fixes, in this order
-patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/btb_overlap_fix.diff
-patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/amo_sba_fix.diff
-patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/minstret_trap_fix.diff
-patch -d third_party/Hazard3 -p1 < flow/hazard3_patch/amo_minmax_fix.diff
-
 # Reference simulator, and the copy with extra tracing used by flow/zh_diverge.py
 cp -R third_party/Hazard3/test/sim/rvcpp tools/rvcpp_zh
 patch -d tools/rvcpp_zh -p1 < flow/rvcpp_trace.diff

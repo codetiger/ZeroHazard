@@ -74,6 +74,9 @@ MCU = dict(MIN, EXTENSION_M=1, EXTENSION_C=1)
 # MCU plus atomics: the next step from mcu to full (gen/zh_gen.py).
 MCUA = dict(MCU, EXTENSION_A=1)
 
+# MCUA plus standard bit manipulation: the next step from mcua to full (gen/zh_gen.py).
+MCUB = dict(MCUA, EXTENSION_ZBA=1, EXTENSION_ZBB=1, EXTENSION_ZBS=1, EXTENSION_ZBKB=1)
+
 # Full: RP2350 (datasheet Table 387).
 FULL = dict(
     MIN,
@@ -97,11 +100,11 @@ FULL = dict(
     FAST_BRANCHCMP=1, BRANCH_PREDICTOR=1,
 )
 
-CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "full": FULL}
+CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "full": FULL}
 
 # GCC -march for each config's binaries (same binaries on every core).
-# min, minc, mcu and mcua list zifencei only so GCC finds a multilib (the toolchain has none for
-# rv32i_zicsr or rv32imc_zicsr; minc links the rv32i one). Those cores don't implement it (EXTENSION_ZIFENCEI=0:
+# All but full list zifencei only so GCC finds a multilib (the toolchain has none for
+# rv32i_zicsr or rv32imc_zicsr; minc links the rv32i one, mcub the rv32imac one). Those cores don't implement it (EXTENSION_ZIFENCEI=0:
 # fence.i traps as illegal). GCC emits no fence.i from C, and zh_bench.py build rejects
 # any binary for a core without Zifencei that contains one.
 MARCH = {
@@ -109,6 +112,7 @@ MARCH = {
     "minc": "rv32ic_zicsr_zifencei",
     "mcu": "rv32imc_zicsr_zifencei",
     "mcua": "rv32imac_zicsr_zifencei",
+    "mcub": "rv32imac_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "full": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
 }
 

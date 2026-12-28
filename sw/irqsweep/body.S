@@ -185,6 +185,22 @@ crit_end:
 	lw a4, 28(s0)
 	add s11, s11, a4
 #endif
+#ifdef __riscv_zbb
+	// bit manipulation: operands from a load and from the instruction ahead, the result as an address
+	lw a4, 0(s0)
+	sh1add a4, a4, s11
+	clz a7, a4
+	add s11, s11, a7
+	rori a7, s11, 7
+	maxu a4, a7, a4
+	brev8 a4, a4
+	bset a7, x0, a7
+	xnor s11, a4, a7
+	andi a7, s1, 1
+	sh2add a7, a7, s0
+	lw a4, 0(a7)
+	pack s11, a4, s11
+#endif
 	fence
 	// store data and address from the instructions just ahead
 	addi a5, s0, 24

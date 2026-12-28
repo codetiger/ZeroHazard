@@ -184,10 +184,17 @@ def groups(cfg):
     out["checks"] = (f"[options]\nisa {isa}\nnbus 2\n\n[depth]\n{depth}\n\n[defines]\n{COMMON_DEFINES}\n"
                      + ("`define ISA_A\n" if e("A") else "") + "`define RISCV_FORMAL_FAIRNESS_MAX_STALL 3\n"
                      + ("" if e("C") else "`define NO_COMPRESSED_ISA\n") + "\n" + SCRIPT + "\n")
+    # Upstream runs the bit-manipulation groups with C and A off, because riscv-formal has no
+    # instruction list for C + Zb* (the main group covers C). A generated core has C and A fixed
+    # on: turning the parameters off would only change its submodules, a mix that is no real core.
+    # So leave them on there and tell the instruction models (a jump to a 2-byte boundary is legal).
+    zb_mode = "`define NO_COMPRESSED_ISA"
+    if e("C") and zh_flow.generated_core(cfg):
+        zb_mode = "`define RISCV_FORMAL_COMPRESSED" + ("\n`define ISA_A" if e("A") else "")
     zb = [n for n in ("Zba", "Zbb", "Zbc", "Zbs") if e(n.upper())]
     if zb:
         out["checks_rv32ib"] = (f"[options]\nisa rv32i{'_'.join(zb)}\nnbus 2\n\n[depth]\ninsn                  25\n\n"
-                                f"[defines]\n{COMMON_DEFINES}\n`define NO_COMPRESSED_ISA\n\n{SCRIPT}\n")
+                                f"[defines]\n{COMMON_DEFINES}\n{zb_mode}\n\n{SCRIPT}\n")
     zbk = [n for n, k in (("Zbkb", "ZBKB"), ("Zbkc", "ZBC"), ("Zbkx", "ZBKX")) if e(k)]
     if zbk:
         # Only the instructions the rv32ib group doesn't already check.
@@ -199,7 +206,7 @@ def groups(cfg):
         keep = sorted({i for n in zbk for i in mine[n]} - (ib if zb else set()))
         filt = "\n".join(f"+ insn_{i}_ch0" for i in keep) + "\n- insn_*"
         out["checks_rv32izbk"] = (f"[options]\nisa rv32i{'_'.join(zbk)}\nnbus 2\n\n[depth]\ninsn                  25\n\n"
-                                  f"[defines]\n{COMMON_DEFINES}\n`define NO_COMPRESSED_ISA\n\n{SCRIPT}\n\n"
+                                  f"[defines]\n{COMMON_DEFINES}\n{zb_mode}\n\n{SCRIPT}\n\n"
                                   f"[filter-checks]\n{filt}\n")
     if e("ZCMP"):
         up = open(os.path.join(H3RF, "riscv-formal", "cores", "hazard3", "checks_zcmp.cfg")).read()

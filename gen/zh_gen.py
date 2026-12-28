@@ -17,8 +17,8 @@ NAME is a file in gen/pipelines/ without .json. A generated core is a config of 
 Hazard3's other modules are used unchanged.
 
 Pipeline description (JSON):
-  base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide)
-                  or "mcua" (RV32IMAC)
+  base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide),
+                  "mcua" (RV32IMAC) or "mcub" (mcua plus Zba, Zbb, Zbs, Zbkb: only the ALU differs)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -152,8 +152,8 @@ def load(name):
     keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
-    if p["base"] not in ("min", "minc", "mcu", "mcua"):
-        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc', 'mcu' and 'mcua')")
+    if p["base"] not in ("min", "minc", "mcu", "mcua", "mcub"):
+        sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only 'min', 'minc', 'mcu', 'mcua' and 'mcub')")
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
     p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])

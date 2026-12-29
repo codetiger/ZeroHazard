@@ -465,12 +465,15 @@ def cmd_bitstream(args):
         sys.exit(f"{out} holds a bitstream built before the timing-model change; move it first")
     f_sys, cpb = synth_soc(args.config, out, args.mhz)
     best = None
-    for seed in range(1, args.seeds + 1):
-        r = pnr_one(out, seed, f_sys, pack=False)
-        fm = sys_clock_fmax(r)
-        print(f"  seed {seed}: Fmax {fm}")
-        if fm and fm >= f_sys:
-            best = pnr_one(out, seed, f_sys, pack=True)
+    for first in range(args.first_seed, args.first_seed + args.seeds, args.jobs):  # a few seeds at a time; the first one that meets the clock is used
+        batch = range(first, min(first + args.jobs, args.first_seed + args.seeds))
+        with ThreadPoolExecutor(args.jobs) as ex:
+            fmax = list(ex.map(lambda s: sys_clock_fmax(pnr_one(out, s, f_sys, pack=False)), batch))
+        for seed, fm in zip(batch, fmax):
+            print(f"  seed {seed}: Fmax {fm}", flush=True)
+        good = [s for s, fm in zip(batch, fmax) if fm and fm >= f_sys]
+        if good:
+            best = pnr_one(out, good[0], f_sys, pack=True)
             break
     if not best or not best.get("bitstream"):
         sys.exit(f"no seed met {f_sys:.3f} MHz")
@@ -509,6 +512,8 @@ def main():
     for x in (q, p):
         x.add_argument("--ff-opt", choices=["dff", "retime"], help="baseline comparison: register optimization")
     b = sub.add_parser("bitstream"); b.add_argument("config")
+    b.add_argument("--jobs", type=int, default=1, help="seeds to place at the same time")
+    b.add_argument("--first-seed", type=int, default=1)
     b.add_argument("--mhz", type=float, required=True)
     b.add_argument("--seeds", type=int, default=10)
     b.add_argument("--regfile-bsram", action="store_true", help="experiment: register file in block RAM")

@@ -15,7 +15,7 @@ Based on Hazard3's riscv-formal setup (test/formal/riscv-formal). The wrapper is
 Hazard3's, with the CPU parameters taken from our config header instead of its fixed
 list, apart from these, which keep upstream's riscv-formal values because riscv-formal
 can't model them or they don't change the pipeline: RESET_VECTOR=0, DEBUG_SUPPORT=0,
-Xh3irq/Xh3pmpm/Xh3power off, NUM_IRQS=1, U_MODE=0, PMP_REGIONS=0, and Zcmp/A only in the
+Xh3irq/Xh3pmpm/Xh3power off, NUM_IRQS=1 (but see OWN_IRQ_CTRL), U_MODE=0, PMP_REGIONS=0, and Zcmp/A only in the
 check groups that enable them (as upstream). Everything that shapes the pipeline comes
 from the config: extensions, REDUCED_BYPASS, FAST_BRANCHCMP, MUL_FAST, MUL_FASTER,
 MULH_FAST, MULDIV_UNROLL, BRANCH_PREDICTOR, RESET_REGFILE.
@@ -57,6 +57,9 @@ FROM_CONFIG = ["EXTENSION_M", "EXTENSION_ZBA", "EXTENSION_ZBB", "EXTENSION_ZBC",
 FORCED = dict(RESET_VECTOR="0", EXTENSION_E="0", EXTENSION_ZILSD="0", EXTENSION_ZCLSD="0", EXTENSION_XH3IRQ="0",
               EXTENSION_XH3PMPM="0", EXTENSION_XH3POWER="0", DEBUG_SUPPORT="0", NUM_IRQS="1", U_MODE="0",
               PMP_REGIONS="0")
+# A core with a generated interrupt controller is checked with it, because the pipeline waits for it after some CSR
+# instructions. Four interrupts are enough for that: zh_gen.py irq proves the controller itself with all of them.
+OWN_IRQ_CTRL = dict(EXTENSION_XH3IRQ="1", NUM_IRQS="4", IRQ_PRIORITY_BITS="4", IRQ_INPUT_BYPASS="4'hf")
 
 BASE_DEPTH = """insn                  25
 reg             1     20
@@ -99,8 +102,14 @@ def make_wrapper(cfg, dst):
     lines = []
     for k in FROM_CONFIG:
         lines.append(f"\t.{k:<20}({raw[k]}),")
-    for k, v in FORCED.items():
+    gen = zh_flow.generated_core(cfg)
+    own_irq = gen and os.path.exists(os.path.join(os.path.dirname(gen), "hazard3_irq_ctrl.v"))
+    for k, v in dict(FORCED, **(OWN_IRQ_CTRL if own_irq else {})).items():
         lines.append(f"\t.{k:<20}({v}),")
+    if own_irq:
+        one = "(* keep *) `rvformal_rand_reg irq;"
+        assert src.count(one) == 1
+        src = src.replace(one, "(* keep *) `rvformal_rand_reg [3:0] irq;")
     c = int(bool(p.get("EXTENSION_C")))
     lines += [f"\t.{'EXTENSION_C':<20}(COMPRESSED && {c}),",
               f"\t.{'EXTENSION_ZCB':<20}(COMPRESSED && {int(bool(p.get('EXTENSION_ZCB')))}),",

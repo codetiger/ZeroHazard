@@ -1,7 +1,7 @@
 // Interrupt sweep for the ZeroHazard SoC: a timer interrupt on every cycle of a mixed piece of code.
 //
 // body.S runs loads, stores, branches, calls, returns, multiplies, divides, CSR instructions, a critical
-// section, exceptions and, where there are any, atomics. It is run once undisturbed, then again and again with the timer set one cycle
+// section, exceptions and, where there are any, atomics and Hazard3's own interrupts (-DZH_XH3IRQ). It is run once undisturbed, then again and again with the timer set one cycle
 // later each time. Whatever the cycle, nothing the code can see may change:
 //   - the same registers and memory at the end, and the same exceptions at the same addresses;
 //   - the same number of instructions retired, plus the handler's;
@@ -22,7 +22,13 @@
 #define NREG 17
 #define NDATA 8
 #define TIMER_INSNS 36           // instructions in the handler (body.S), timer interrupt
-#define SOFT_INSNS 29            // and software interrupt
+#ifdef ZH_XH3IRQ
+#define SOFT_INSNS 31            // and software interrupt
+#define MIE_EXT (1u << 11)
+#else
+#define SOFT_INSNS 29
+#define MIE_EXT 0
+#endif
 #define LRSC_INSNS 4             // in the lr/sc loop in body.S
 
 void body(uint32_t *regs, uint32_t *data);
@@ -75,10 +81,11 @@ int main(void)
 	MTIMECMPH = 0;
 	MTIMECMP = -1u;
 	asm volatile ("csrw mtvec, %0\n csrw mcountinhibit, zero" :: "r"(irq_handler));
-	asm volatile ("csrw mie, %0\n csrsi mstatus, 8" :: "r"((1u << 7) | (1u << 3)));
+	asm volatile ("csrw mie, %0\n csrsi mstatus, 8" :: "r"((1u << 7) | (1u << 3) | MIE_EXT));
 	run(&ref, -1);
 	run(&ref, -1);
 	kv("cycles ", ref.cycles); kv(" instret ", ref.instret); kv(" exceptions ", ref.exc); puts_("\n");
+	kv("result ", ref.regs[7]); puts_("\n");
 	for (int round = 0; round < 3; ++round)
 	{
 		uint32_t taken = 0, pcs = 0, lo = -1u, hi = 0, digest = 0;

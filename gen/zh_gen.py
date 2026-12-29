@@ -5,13 +5,15 @@
   zh_gen.py equiv  NAME...   prove a core cycle-equivalent to stock Hazard3 (Yosys equiv_*)
   zh_gen.py queue  NAME...   prove a generated fetch unit equal to Hazard3's
   zh_gen.py csr    NAME...   prove generated CSRs equal to Hazard3's
+  zh_gen.py irq    NAME...   prove a generated interrupt controller equal to Hazard3's with registered inputs
   zh_gen.py list             describe every pipeline in gen/pipelines/
 
 NAME is a file in gen/pipelines/ without .json. A generated core is a config of its own,
 <base>_zh_<NAME>, so every flow script takes it like a Hazard3 config:
   build/gen/<config>/hazard3_core.v           replaces hazard3_core.v (same ports and parameters)
   build/gen/<config>/hazard3_frontend.v       only with fetch_queue = "lutram": replaces hazard3_frontend.v
-  build/gen/<config>/hazard3_csr.v            only with csr_storage = "lutram": replaces hazard3_csr.v
+  build/gen/<config>/hazard3_csr.v            only with csr_storage = "lutram" or irq_ctrl = "tree": replaces hazard3_csr.v
+  build/gen/<config>/hazard3_irq_ctrl.v       only with irq_ctrl = "tree": replaces hazard3_irq_ctrl.v
   build/gen/<config>/hazard3_rvfi_monitor.vh  only with jumps from M or a stage D: matching RVFI monitor
   soc/configs/generated/cfg_<config>.vh       CPU parameters
 Hazard3's other modules are used unchanged.
@@ -19,7 +21,7 @@ Hazard3's other modules are used unchanged.
 Pipeline description (JSON):
   base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide),
                   "mcua" (RV32IMAC), "mcub" (mcua plus Zba, Zbb, Zbs, Zbkb: only the ALU differs)
-                  or "mcuz" (mcub plus Zcb and Zcmp; below)
+                  "mcuz" (mcub plus Zcb and Zcmp; below) or "mcui" (mcuz plus the RP2350's interrupts; below)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -29,6 +31,7 @@ Pipeline description (JSON):
   operand_hold    "reread", "hold" or "capture": how X's operands survive a stall (below); default "reread"
   fetch_queue     "regs" (stock) or "lutram": what holds the fetched instructions; default "regs"
   csr_storage     "regs" (stock) or "lutram": what holds the counters and mscratch; default "regs"
+  irq_ctrl        "stock" or "tree": Hazard3's interrupt controller or a faster one (below); default "stock"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
       store_data  store data replaced in M, from "W"
@@ -97,6 +100,12 @@ The return in cm.popret comes before the stack pointer's update, which stays in 
 frontend is redirected (the CIR lock). A jump from X would flush that update, so with a stage D the return
 waits in D, with bubbles going to X, until D has sent its jump (d_ret_wait).
 
+irq_ctrl "tree" (base "mcui"): Hazard3's interrupt controller compares every interrupt with the preemption levels,
+chooses one and updates the levels in one cycle, which limits the clock whatever the pipeline. This one takes two
+(IRQ_TREE). It behaves in every cycle like Hazard3's with all inputs registered (IRQ_INPUT_BYPASS = 0), whatever that
+parameter says ("irq" proves it), except in the cycle after a CSR instruction that can change the choice. The next
+instruction waits for that cycle in X.
+
 fetch_queue "lutram": the two-entry fetch queue keeps its instructions in LUT RAM, with a one-bit read
 and write pointer, instead of shifting them through registers. The valid and error bits stay in
 registers, so the fetch unit behaves the same in every cycle ("queue" proves it). It is Hazard3's
@@ -150,7 +159,7 @@ STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
 
 
-BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz")
+BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui")
 
 
 def load(name):
@@ -161,7 +170,8 @@ def load(name):
     p.setdefault("early_jump", "none")
     p.setdefault("fetch_queue", "regs")
     p.setdefault("csr_storage", "regs")
-    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage"}
+    p.setdefault("irq_ctrl", "stock")
+    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     if p["base"] not in BASES:
@@ -194,6 +204,10 @@ def load(name):
         sys.exit(f"{name}: fetch_queue must be regs or lutram")
     if p["csr_storage"] not in ("regs", "lutram"):
         sys.exit(f"{name}: csr_storage must be regs or lutram")
+    if p["irq_ctrl"] not in ("stock", "tree"):
+        sys.exit(f"{name}: irq_ctrl must be stock or tree")
+    if p["irq_ctrl"] == "tree" and not gen_configs.CONFIGS[p["base"]]["EXTENSION_XH3IRQ"]:
+        sys.exit(f"{name}: irq_ctrl = tree needs a base with Hazard3's interrupt controller")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -971,6 +985,11 @@ def atomics_operands(txt):
     return txt
 
 
+def own_csrs(p):
+    """Whether the core needs a generated hazard3_csr.v."""
+    return p["csr_storage"] == "lutram" or p["irq_ctrl"] == "tree"
+
+
 def core_text(p):
     with open(os.path.join(HERE, "core_min.v.in")) as f:
         txt = f.read()
@@ -1010,6 +1029,15 @@ def core_text(p):
         txt = replace_once(txt, "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n",
                            "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n"
                            "	.csr_busy                   (csr_busy),\n", what)
+    if p["irq_ctrl"] == "tree":
+        what = "core changed: review irq_busy"
+        txt = replace_once(txt, "wire x_stall_on_raw =\n",
+                           "// The interrupt controller is choosing again after a CSR instruction. The next instruction waits for it like\n"
+                           "// for an operand, so an interrupt that has just been enabled or forced is taken before it, as on Hazard3.\n"
+                           "wire irq_busy;\n\nwire x_stall_on_raw =\n	irq_busy ||\n", what)
+        txt = replace_once(txt, "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n",
+                           "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n"
+                           "	.irq_busy                   (irq_busy),\n", what)
     return txt
 
 
@@ -1180,8 +1208,8 @@ def csr_source():
         return f.read()
 
 
-def csr_text():
-    """Hazard3's CSRs with csr_storage = lutram. For configs with CSR_COUNTER and CSR_M_TRAP."""
+def csr_text(p):
+    """Hazard3's CSRs with csr_storage = lutram, irq_ctrl = tree or both. For configs with CSR_COUNTER and CSR_M_TRAP."""
     txt = csr_source()
     what = "hazard3_csr.v changed: review csr_text()"
 
@@ -1191,17 +1219,147 @@ def csr_text():
         i, j = txt.index(first), txt.index(last)
         assert i < j, what
         txt = txt[:i] + new + txt[j:]
-    cut("reg [XLEN-1:0] mscratch;\n", "// Trap vector base\n", "")
-    cut("reg mcountinhibit_cy;\n", "// Note we still implement tm,", CSR_COUNTERS)
-    txt = replace_once(txt, "	output wire               write_is_fetch_ordered,\n",
-                       "	output wire               write_is_fetch_ordered,\n"
-                       "	output wire               csr_busy, // a CSR instruction must wait\n", what)
-    txt = replace_once(txt, "rdata = mscratch;", "rdata = csr_ram_rdata;", what)
-    for name, val in (("mcycle", "cnt_rdata"), ("minstret", "cnt_rdata"),
-                      ("mcycleh", "csr_ram_rdata"), ("minstreth", "csr_ram_rdata")):
-        assert txt.count(f"rdata = {name};") == 2, what
-        txt = txt.replace(f"rdata = {name};", f"rdata = {val};")
-    return "// Generated by gen/zh_gen.py from Hazard3's hazard3_csr.v (csr_storage = lutram)\n" + txt
+    if p["csr_storage"] == "lutram":
+        txt = replace_once(txt, "	output wire               write_is_fetch_ordered,\n",
+                           "	output wire               write_is_fetch_ordered,\n"
+                           "	output wire               csr_busy, // a CSR instruction must wait\n", what)
+        cut("reg [XLEN-1:0] mscratch;\n", "// Trap vector base\n", "")
+        cut("reg mcountinhibit_cy;\n", "// Note we still implement tm,", CSR_COUNTERS)
+        txt = replace_once(txt, "rdata = mscratch;", "rdata = csr_ram_rdata;", what)
+        for name, val in (("mcycle", "cnt_rdata"), ("minstret", "cnt_rdata"),
+                          ("mcycleh", "csr_ram_rdata"), ("minstreth", "csr_ram_rdata")):
+            assert txt.count(f"rdata = {name};") == 2, what
+            txt = txt.replace(f"rdata = {name};", f"rdata = {val};")
+    if p["irq_ctrl"] == "tree":
+        txt = replace_once(txt, "	output wire               write_is_fetch_ordered,\n",
+                           "	output wire               write_is_fetch_ordered,\n"
+                           "	output wire               irq_busy, // the next instruction must wait\n", what)
+        txt = replace_once(txt, "		.meicontext_clearts   (meicontext_clearts),\n",
+                           "		.irq_busy             (irq_busy),\n		.meicontext_clearts   (meicontext_clearts),\n", what)
+        txt = replace_once(txt, "	assign meicontext_clearts = 1'b0;\n", "	assign meicontext_clearts = 1'b0;\n	assign irq_busy = 1'b0;\n", what)
+    opts = ", ".join(f"{k} = {p[k]}" for k, v in (("csr_storage", "lutram"), ("irq_ctrl", "tree")) if p[k] == v)
+    return f"// Generated by gen/zh_gen.py from Hazard3's hazard3_csr.v ({opts})\n" + txt
+
+
+# Nodes are numbered like a heap: 1 is the root, 2n and 2n+1 are the children of n, and the last N_LEAF are the
+# interrupts. The nodes from IRQ_CUT to 2*IRQ_CUT-1 are registers (a power of two: 1 registers the root).
+IRQ_CUT = 2
+IRQ_TREE = """// Hazard3 compares every interrupt with both preemption levels and then chooses. Here the highest-priority
+// enabled and pending interrupt is chosen first, and only that one is compared: if it is too low, so are the
+// others. The choice takes two cycles, so it is made from the inputs of the input registers. Whether any
+// interrupt is above the preemption level is worked out in the first one, as the pipeline needs it early.
+// Both are wrong in the cycle after an enable, force, priority or level has changed (irq_busy): nothing is
+// pending in that cycle, and the next instruction waits.
+
+localparam W_LEAF = NUM_IRQS > 1 ? $clog2(NUM_IRQS) : 1;
+localparam N_LEAF = 1 << W_LEAF;
+localparam CUT = @CUT@;
+
+wire [5*2*N_LEAF-1:0]      node_key; // enabled and pending, priority
+wire [W_LEAF*2*N_LEAF-1:0] node_irq;
+assign node_key[0 +: 5] = 5'h00;
+assign node_irq[0 +: W_LEAF] = {W_LEAF{1'b0}};
+
+generate
+for (g = 1; g < 2 * N_LEAF; g = g + 1) begin: node
+	wire [4:0]        key;
+	wire [W_LEAF-1:0] num;
+	if (g >= N_LEAF + NUM_IRQS) begin: none
+		assign key = 5'h00;
+		assign num = {W_LEAF{1'b0}};
+	end else if (g >= N_LEAF) begin: leaf
+		assign key = {(irq[g - N_LEAF] || meifa[g - N_LEAF]) && meiea[g - N_LEAF], meipra[4 * (g - N_LEAF) +: 4]};
+		assign num = g - N_LEAF;
+	end else begin: choice
+		// The lower number wins if both have the same priority
+		wire right = node_key[5 * (2 * g + 1) +: 5] > node_key[5 * (2 * g) +: 5];
+		assign key = right ? node_key[5 * (2 * g + 1) +: 5]           : node_key[5 * (2 * g) +: 5];
+		assign num = right ? node_irq[W_LEAF * (2 * g + 1) +: W_LEAF] : node_irq[W_LEAF * (2 * g) +: W_LEAF];
+	end
+	if (g >= CUT && g < 2 * CUT) begin: cut
+		// Always clocked, like the input registers
+		reg [4:0]        key_r;
+		reg [W_LEAF-1:0] num_r;
+		always @ (posedge clk_always_on or negedge rst_n) begin
+			if (!rst_n) begin
+				key_r <= 5'h00;
+				num_r <= {W_LEAF{1'b0}};
+			end else begin
+				key_r <= key;
+				num_r <= num;
+			end
+		end
+		assign node_key[5 * g +: 5] = key_r;
+		assign node_irq[W_LEAF * g +: W_LEAF] = num_r;
+	end else begin: no_cut
+		assign node_key[5 * g +: 5] = key;
+		assign node_irq[W_LEAF * g +: W_LEAF] = num;
+	end
+end
+endgenerate
+
+wire              best_vld = node_key[5 + 4];
+wire [3:0]        best_pri = node_key[5 +: 4];
+wire [W_LEAF-1:0] best_irq = node_irq[W_LEAF +: W_LEAF];
+
+// The interrupts are above the level if the best of any of these nodes is
+localparam LVL = N_LEAF > 8 ? 8 : N_LEAF;
+reg above_preempt_nxt;
+always @ (*) begin: compare_preempt
+	integer i;
+	above_preempt_nxt = 1'b0;
+	for (i = LVL; i < 2 * LVL; i = i + 1)
+		above_preempt_nxt = above_preempt_nxt || node_key[5 * i + 4] && {1'b0, node_key[5 * i +: 4]} >= meicontext_preempt;
+end
+
+reg above_preempt;
+always @ (posedge clk_always_on or negedge rst_n) begin
+	if (!rst_n) begin
+		above_preempt <= 1'b0;
+	end else begin
+		above_preempt <= above_preempt_nxt;
+	end
+end
+
+reg choosing;
+assign irq_busy = choosing;
+always @ (posedge clk_always_on or negedge rst_n) begin
+	if (!rst_n) begin
+		choosing <= 1'b0;
+	end else begin
+		choosing <= wen_m_mode && (addr == MEIEA || addr == MEIFA || addr == MEIPRA || addr == MEICONTEXT || addr == MEINEXT) ||
+			ren_m_mode && addr == MEINEXT || // may clear a force bit
+			trapreg_update_enter || trapreg_update_exit;
+	end
+end
+
+assign external_irq_pending = above_preempt && !choosing;
+assign meinext_noirq        = !(best_vld && best_pri >= meicontext_ppreempt);
+assign meinext_irq          = best_irq & {W_LEAF{!meinext_noirq}}; // zero-extended
+
+always @ (*) eirq_highest_priority = best_pri & {4{!meinext_noirq}};
+
+"""
+
+
+def irq_ctrl_source():
+    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_irq_ctrl.v")) as f:
+        return f.read()
+
+
+def irq_ctrl_text(p=None):
+    """Hazard3's interrupt controller with irq_ctrl = tree."""
+    txt = irq_ctrl_source()
+    what = "hazard3_irq_ctrl.v changed: review irq_ctrl_text()"
+    txt = replace_once(txt, "	output wire                meicontext_clearts,\n",
+                       "	output wire                irq_busy, // the next instruction must wait\n"
+                       "	output wire                meicontext_clearts,\n", what)
+    txt = replace_once(txt, "	if (IRQ_INPUT_BYPASS[g]) begin: no_reg\n		assign irq_r[g] = irq[g];\n	end else begin: have_reg\n",
+                       "	if (1) begin: have_reg // whatever IRQ_INPUT_BYPASS says\n", what)
+    first, last = "reg [NUM_IRQS-1:0] eirq_active_above_preempt;\n", "// ----------------------------------------------------------------------------\n// CSR read\n"
+    assert txt.count(first) == 1 and txt.count(last) == 1, what
+    txt = txt[:txt.index(first)] + IRQ_TREE.replace("@CUT@", str(IRQ_CUT)) + txt[txt.index(last):]
+    return "// Generated by gen/zh_gen.py from Hazard3's hazard3_irq_ctrl.v (irq_ctrl = tree)\n" + txt
 
 
 def core_path(config):
@@ -1228,10 +1386,12 @@ def build(name):
         write(monitor, monitor_text(p))
     elif os.path.exists(monitor):
         os.remove(monitor)
-    for key, module, text in (("fetch_queue", "hazard3_frontend.v", frontend_text), ("csr_storage", "hazard3_csr.v", csr_text)):
+    for own, module, text in ((p["fetch_queue"] == "lutram", "hazard3_frontend.v", lambda p: frontend_text()),
+                              (own_csrs(p), "hazard3_csr.v", csr_text),
+                              (p["irq_ctrl"] == "tree", "hazard3_irq_ctrl.v", irq_ctrl_text)):
         path = os.path.join(os.path.dirname(core_path(p["config"])), module)
-        if p[key] == "lutram":
-            write(path, text())
+        if own:
+            write(path, text(p))
         elif os.path.exists(path):
             os.remove(path)
     print(f"{p['config']}: {core_path(p['config'])} (sha256 {hashlib.sha256(txt.encode()).hexdigest()[:12]})")
@@ -1270,7 +1430,7 @@ def equiv(name):
     p = build(name)
     if p["branch_resolve"] != "X" or "D" in p["stages"]:
         sys.exit(f"{name}: not cycle-equivalent to Hazard3 by design (branch_resolve = M or a stage D)")
-    if p["fetch_queue"] != "regs" or p["csr_storage"] != "regs":
+    if p["fetch_queue"] != "regs" or own_csrs(p):
         sys.exit(f"{name}: prove the LUT RAM units with `queue` and `csr`, and the core without them")
     stock = f"{p['base']}_rb0_fbc{int(p['fast_branchcmp'])}"
     out = os.path.join(ROOT, "build", "gen", p["config"], "equiv")
@@ -1340,13 +1500,17 @@ endmodule
 """
 
 
-def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, extra=(), unchecked=(), mutate=None):
+def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, extra=(), unchecked=(), mutate=None, params=None):
     """Prove a generated module equal to Hazard3's, by induction. same: registers both have.
     gold_state, gate_state: {name: (width, expression)} of the others, for the relation to use as gold_<name>,
     gate_<name>. unchecked: outputs that the relation compares itself. mutate: (old, new) in the
-    generated module, to check that the proof can fail."""
+    generated module, to check that the proof can fail. params: other parameters than the config's."""
     import zh_flow
-    out = os.path.join(ROOT, "build", "gen", p["config"], "prove_" + module)
+    tag = "".join(f"_{k}_{v}" for k, v in (params or {}).items() if isinstance(v, int))
+    cfg = p["config"] + tag
+    if params:
+        write(os.path.join(zh_flow.CFGDIR, f"cfg_{cfg}.vh"), gen_configs.emit(cfg, dict(gen_configs.CONFIGS[p["base"]], **params)))
+    out = os.path.join(ROOT, "build", "gen", p["config"], "prove_" + module + tag + (f"_mutated{abs(hash(mutate))}" if mutate else ""))
     if mutate:
         gate = replace_once(gate, *mutate, "mutation")
 
@@ -1378,7 +1542,7 @@ def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, ex
         write(os.path.join(out, name + ".v"), txt)
     files = " ".join([os.path.join(out, n + ".v") for n in ("gold", "gate", "miter")] +
                      [os.path.join(zh_flow.H3HDL, n) for n in extra])
-    ys = (f"{zh_flow.read_verilog_cmd(p['config'])} -formal {files}\n"
+    ys = (f"{zh_flow.read_verilog_cmd(cfg)} -formal {files}\n"
           "hierarchy -check -top zh_miter\nproc\nflatten\nopt_clean\nmemory\nopt -full\nasync2sync\n"
           f"chformal -lower\nopt_clean\nselect -assert-min {len(outs) + 1} t:$assert\n"
           "sat -tempinduct -prove-asserts -set-assumes -maxsteps 8 -verify zh_miter\n")
@@ -1386,7 +1550,7 @@ def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, ex
         f.write(ys)
     r = subprocess.run([zh_flow.YOSYS, "-q", "-l", os.path.join(out, "prove.log"), "-s", os.path.join(out, "prove.ys")],
                        capture_output=True, text=True)
-    print(f"{p['config']} vs {module}.v: {'EQUAL' if r.returncode == 0 else 'NOT PROVEN'}")
+    print(f"{cfg} vs {module}.v: {'EQUAL' if r.returncode == 0 else 'NOT PROVEN'}")
     if r.returncode:
         print("  " + "\n  ".join((r.stdout + r.stderr).strip().splitlines()[-4:]))
     return r.returncode == 0
@@ -1479,16 +1643,49 @@ def csr(name, mutate=None):
                      f"{c}_inhibit": (1, f"mcountinhibit_{c}")})
         gate.update({f"{c}_{x}": (1, f"{c}_{x}") for x in ("pend_l", "pend_h", "ones")})
     return unit_equal(
-        p, "hazard3_csr", csr_source(), csr_text(), same,
+        p, "hazard3_csr", csr_source(), csr_text(dict(p, irq_ctrl="stock")), same,
         dict(scratch=(32, "mscratch"), cy=(64, "{mcycleh, mcycle}"), ir=(64, "{minstreth, minstret}")), gate, CSR_RELATION,
         extra=["hazard3_irq_ctrl.v", "arith/hazard3_onehot_encode.v", "arith/hazard3_onehot_priority.v",
                "arith/hazard3_onehot_priority_dynamic.v", "arith/hazard3_priority_encode.v"],
         unchecked=["rdata", "pmp_cfg_wdata", "trig_cfg_wdata"], mutate=mutate)
 
 
+# Hazard3's controller is taken with every interrupt input registered (IRQ_INPUT_BYPASS = 0). While choosing, the
+# generated one says that nothing is pending. The assumptions are what hazard3_csr.v guarantees: an instruction waits
+# for irq_busy, and M enters an external interrupt only if one is pending.
+IRQ_RELATION = """
+always @ (*) assume (!(wen_m_mode || ren_m_mode) || !gate_irq_busy);
+always @ (*) assume (!(trapreg_update_enter && trap_entry_is_eirq) || gate_external_irq_pending);
+always @ (*) if (rst_n) begin
+	assert (gate_external_irq_pending == (gold_external_irq_pending && !gate_choosing));
+	assert (gate_choosing || gate_best == gold_best);
+	assert (gold_rdata == gate_rdata || gate_choosing && addr == 12'hbe4);
+	assert (gate_irq_busy == gate_choosing);
+end
+"""
+
+
+def irq(name, mutate=None, num=None):
+    """Prove the generated interrupt controller equal to Hazard3's with registered inputs, whenever the core may use it."""
+    p = build(name)
+    if p["irq_ctrl"] != "tree":
+        sys.exit(f"{name}: uses Hazard3's own interrupt controller")
+    gold = replace_once(irq_ctrl_source(), "if (IRQ_INPUT_BYPASS[g])", "if (0)", "hazard3_irq_ctrl.v changed: review irq()")
+    best = dict(best=(14, "{meinext_noirq, eirq_highest_priority, meinext_irq}"))
+    return unit_equal(
+        p, "hazard3_irq_ctrl", gold, irq_ctrl_text(p),
+        ["irq_r", "meiea", "meifa", "meipra", "meicontext_pppreempt", "meicontext_ppreempt", "meicontext_preempt", "meicontext_noirq",
+         "meicontext_irq", "meicontext_mreteirq"],
+        best, dict(best, choosing=(1, "choosing")), IRQ_RELATION,
+        extra=["arith/hazard3_onehot_encode.v", "arith/hazard3_onehot_priority.v", "arith/hazard3_onehot_priority_dynamic.v",
+               "arith/hazard3_priority_encode.v"],
+        unchecked=["rdata", "external_irq_pending"], mutate=mutate,
+        params=num and dict(NUM_IRQS=num, IRQ_INPUT_BYPASS=f"{{{num}{{1'b1}}}}"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "equiv", "queue", "csr", "list"])
+    ap.add_argument("cmd", choices=["build", "equiv", "queue", "csr", "irq", "list"])
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.cmd == "list":
@@ -1500,7 +1697,7 @@ def main():
         return
     if not a.names:
         ap.error("give at least one pipeline name")
-    ok = [dict(build=build, equiv=equiv, queue=queue, csr=csr)[a.cmd](n) for n in a.names]
+    ok = [dict(build=build, equiv=equiv, queue=queue, csr=csr, irq=irq)[a.cmd](n) for n in a.names]
     sys.exit(0 if all(ok) else 1)
 
 

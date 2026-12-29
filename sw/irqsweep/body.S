@@ -3,6 +3,14 @@
 #define MTIMECMP 0x108
 #define SET_SOFT 0x010
 #define CLR_SOFT 0x014
+#define SET_IRQ  0x020
+#define CLR_IRQ  0x030
+// Hazard3's interrupt controller, tested with -DZH_XH3IRQ. Bits 31:16 of the first three are data for the lines
+// (four, for priorities) chosen by the low bits.
+#define meiea    0xbe0
+#define meifa    0xbe2
+#define meipra   0xbe3
+#define meinext  0xbe4
 
 .option norelax
 .section .text.irqsweep, "ax"
@@ -285,6 +293,80 @@ zc_branch: // the return behind branches not taken and taken, and after a call
 	cm.popret {ra, s0-s3}, 32
 zc_end:
 #endif
+#ifdef ZH_XH3IRQ
+	// Interrupts 0 to 3 at priorities 1 to 4. A forced one is taken before the next instruction, whatever that
+	// is: the handler mixes its number and return address into exc_hash.
+	li a5, 0x43210000
+	csrw meipra, a5
+	li a5, 0x000f0000
+	csrw meiea, a5
+	li a6, 0x00010000
+	li a7, 0x00050000
+	csrs meifa, a7          // two: 2, then 0
+	lw a4, 0(s0)
+	csrs meifa, a6
+	sw a4, 28(s0)
+	csrs meifa, a6
+	mul a4, s1, a4
+	csrs meifa, a6
+	divu a4, s2, s3
+	csrs meifa, a6
+	beqz zero, 1f
+	addi s11, s11, 100
+1:	csrs meifa, a6
+	jal leaf
+	csrs meifa, a6
+	amoadd.w a4, s3, (s0)
+	csrs meifa, a6
+	cm.push {ra, s0-s1}, -16
+	csrs meifa, a6
+	cm.pop {ra, s0-s1}, 16
+	csrs meifa, a6
+	csrr a4, meinext        // none left
+	add s11, s11, a4
+	// Read by software with interrupts off: the choice must be up to date straight after each change.
+	csrci mstatus, 8
+	li a7, 0x000b0000       // 0, 1 and 3
+	csrs meifa, a7
+	csrr a4, meinext        // 3, and clears it
+	slli s11, s11, 1
+	add s11, s11, a4
+	csrr a4, meinext        // 1
+	slli s11, s11, 1
+	add s11, s11, a4
+	csrs meifa, a7          // 0, 1 and 3 again
+	li a5, 0x10550000       // now 0 and 1 share priority 5, and 3 has 1
+	csrw meipra, a5
+	csrr a4, meinext        // 0
+	slli s11, s11, 1
+	add s11, s11, a4
+	li a5, 0x00010000
+	csrc meiea, a5
+	csrr a4, meinext        // 1
+	slli s11, s11, 1
+	add s11, s11, a4
+	csrr a4, meinext        // 3
+	slli s11, s11, 1
+	add s11, s11, a4
+	// An input line. The nops allow for registered inputs (IRQ_INPUT_BYPASS = 0)
+	lui a5, 0xc0000
+	li a4, 4
+	sw a4, SET_IRQ(a5)
+	lw a4, SET_IRQ(a5)
+	nop
+	csrr a4, meinext        // 2
+	slli s11, s11, 1
+	add s11, s11, a4
+	li a4, 4
+	sw a4, CLR_IRQ(a5)
+	lw a4, SET_IRQ(a5)
+	nop
+	csrr a4, meinext        // none
+	slli s11, s11, 1
+	add s11, s11, a4
+	li a4, 0
+	csrsi mstatus, 8
+#endif
 	fence
 	// store data and address from the instructions just ahead
 	addi a5, s0, 24
@@ -377,6 +459,10 @@ irq_handler:
 	lw t3, SET_SOFT(t0)     // the write is done
 	j restore
 soft:
+#ifdef ZH_XH3IRQ
+	addi t2, t2, -4
+	beqz t2, external
+#endif
 	li t3, 1
 	sw t3, CLR_SOFT(t0)
 	lw t3, SET_SOFT(t0)
@@ -387,6 +473,19 @@ soft:
 	addi t3, t3, 1
 	sw t3, 12(t2)
 	j restore
+#ifdef ZH_XH3IRQ
+external:
+	csrrsi t3, meinext, 1
+	la t1, exc_hash
+	lw t2, 0(t1)
+	slli t0, t2, 5
+	add t2, t2, t0
+	add t2, t2, t3
+	csrr t3, mepc
+	xor t2, t2, t3
+	sw t2, 0(t1)
+	j restore
+#endif
 exception:
 	la t1, exc_hash
 	lw t3, 0(t1)

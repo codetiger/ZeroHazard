@@ -2,7 +2,7 @@
 
 ZeroHazard aims to tune the pipeline of [Hazard3](https://github.com/Wren6991/Hazard3), a 3-stage RISC-V core. A search tool will pick the stage cuts, the forwarding paths and the stage that resolves branches, then generate a drop-in replacement for Hazard3's pipeline control logic. The target is more CoreMark/s per LUT and flip-flop on the Sipeed Tang Nano 20K (Gowin GW2AR-18).
 
-**Status:** the generator (`gen/zh_gen.py`) works for RV32I (`min`) and with compressed instructions (`minc`), multiply/divide (`mcu`), atomics (`mcua`), bit manipulation (`mcub`) and the Zcb and Zcmp compressed instructions (`mcuz`) added in turn. The rest of the `full` config and the search do not exist yet. This is its best design so far, `four_cap_qc`, against Hazard3 with the same instructions:
+**Status:** the generator (`gen/zh_gen.py`) works for RV32I (`min`) and with compressed instructions (`minc`), multiply/divide (`mcu`), atomics (`mcua`), bit manipulation (`mcub`), the Zcb and Zcmp compressed instructions (`mcuz`) and the RP2350's 52 prioritised interrupts (`mcui`) added in turn. The rest of the `full` config and the search do not exist yet. This is its best design so far, `four_cap_qc`, against Hazard3 with the same instructions:
 
 | Config | ISA | Area | Clock | CoreMark speed (95% interval) |
 |---|---|---|---|---|
@@ -12,8 +12,11 @@ ZeroHazard aims to tune the pipeline of [Hazard3](https://github.com/Wren6991/Ha
 | `mcua` | RV32IMAC | −6% | +29% | +26% (+24 to +30) |
 | `mcub` | RV32IMAC + Zba, Zbb, Zbs, Zbkb | −6% | +31% | +28% (+26 to +31) |
 | `mcuz` | `mcub` + Zcb, Zcmp | −6% | +33% | +30% (+26 to +32) |
+| `mcui` | `mcuz` + Xh3irq, 52 interrupts | −25% | +73% | +70% (+66 to +74) |
 
 The design has four stages. Speed is the median clock of 30 place-and-route runs and the cycle count together; a small change to the design can move it by a few points. The area saving comes from keeping counters and queued instructions in LUT RAM, which would shrink stock too.
+
+Much of the `mcui` gain is not from the pipeline. Hazard3's interrupt controller limits that config to about 30 MHz, so the generator replaces it with a faster one that sees a change on an interrupt line one cycle later. Stock Hazard3 with only that replacement is 21% smaller and 30% faster. Against that core, the four-stage design is 5% smaller and runs CoreMark 31% faster (+28 to +33).
 
 ## Baseline
 

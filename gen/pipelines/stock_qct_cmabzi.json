@@ -1,0 +1,16 @@
+{
+  "description": "As stock_qc_cmabz, with the RP2350's 52 prioritised interrupts and the two-cycle interrupt controller",
+  "base": "mcui",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "fetch_queue": "lutram",
+  "csr_storage": "lutram",
+  "irq_ctrl": "tree",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

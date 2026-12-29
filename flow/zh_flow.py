@@ -81,7 +81,7 @@ def generated_core(config):
 def generated_units_sha256(config):
     """Hashes of the other Hazard3 modules the generator replaces for this config."""
     core = generated_core(config) if config else None
-    paths = [os.path.join(os.path.dirname(core), n) for n in ("hazard3_frontend.v", "hazard3_csr.v", "hazard3_irq_ctrl.v")] if core else []
+    paths = [os.path.join(os.path.dirname(core), n) for n in ("hazard3_frontend.v", "hazard3_csr.v", "hazard3_irq_ctrl.v", "hazard3_pmp.v")] if core else []
     return {os.path.basename(q): sha256(q) for q in paths if os.path.exists(q)}
 
 

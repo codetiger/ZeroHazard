@@ -83,6 +83,18 @@ MCUZ = dict(MCUB, EXTENSION_ZCB=1, EXTENSION_ZCMP=1)
 # MCUZ plus the RP2350's interrupts, 52 lines with 16 priorities: the next step from mcuz to full (gen/zh_gen.py).
 MCUI = dict(MCUZ, EXTENSION_XH3IRQ=1, NUM_IRQS=52, IRQ_PRIORITY_BITS=4, IRQ_INPUT_BYPASS="{52{1'b1}}")
 
+# MCUI plus the RP2350's memory protection and user mode: the next step from mcui to full (gen/zh_gen.py).
+MCUP = dict(
+    MCUI, U_MODE=1, EXTENSION_XH3PMPM=1,
+    PMP_REGIONS=11, PMP_GRAIN=3, PMP_MATCH_NAPOT=1, PMP_MATCH_TOR=0,
+    PMP_HARDWIRED="11'h700",
+    # Regions 8..10 (index i at bits [32*i +: 32]): ROM 0x0-0x0fffffff,
+    # peripherals 0x40000000-0x5fffffff, SIO 0xd0000000-0xdfffffff (NAPOT).
+    PMP_HARDWIRED_ADDR="{32'h35ffffff, 32'h13ffffff, 32'h01ffffff, {8{32'h0}}}",
+    # NAPOT (A=3) + U-mode RWX, unlocked.
+    PMP_HARDWIRED_CFG="{8'h1f, 8'h1f, 8'h1f, {8{8'h00}}}",
+)
+
 # Full: RP2350 (datasheet Table 387).
 FULL = dict(
     MIN,
@@ -106,7 +118,7 @@ FULL = dict(
     FAST_BRANCHCMP=1, BRANCH_PREDICTOR=1,
 )
 
-CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "mcuz": MCUZ, "mcui": MCUI, "full": FULL}
+CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "mcuz": MCUZ, "mcui": MCUI, "mcup": MCUP, "full": FULL}
 
 # GCC -march for each config's binaries (same binaries on every core).
 # All but full list zifencei only so GCC finds a multilib (the toolchain has none for
@@ -121,6 +133,7 @@ MARCH = {
     "mcub": "rv32imac_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "mcuz": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "mcui": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
+    "mcup": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "full": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
 }
 

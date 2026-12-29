@@ -21,7 +21,8 @@ Hazard3's other modules are used unchanged.
 Pipeline description (JSON):
   base            feature set: "min" (RV32I), "minc" (RV32IC), "mcu" (RV32IMC, sequential multiply/divide),
                   "mcua" (RV32IMAC), "mcub" (mcua plus Zba, Zbb, Zbs, Zbkb: only the ALU differs)
-                  "mcuz" (mcub plus Zcb and Zcmp; below) or "mcui" (mcuz plus the RP2350's interrupts; below)
+                  "mcuz" (mcub plus Zcb and Zcmp; below) "mcui" (mcuz plus the RP2350's interrupts; below)
+                  or "mcup" (mcui plus the RP2350's memory protection and user mode)
   stages          stage names: ["F", "X", "M"] or ["F", "D", "X", "M"]
   decode          stage that holds hazard3_decode.v: "X" with three stages, "D" with four
   branch_resolve  stage that sends jumps and taken branches to the frontend, "X" or "M" (below)
@@ -106,6 +107,13 @@ chooses one and updates the levels in one cycle, which limits the clock whatever
 parameter says ("irq" proves it), except in the cycle after a CSR instruction that can change the choice. The next
 instruction waits for that cycle in X.
 
+pmp_check "registered" (base "mcup", with a stage D and operand_hold = capture): Hazard3 adds up a load/store address, checks it
+against every PMP region and masks the bus request in one cycle, which limits the clock. Here the answer goes
+into a register, and a load or store waits in X for it, for one cycle. Nothing goes out on the bus before. In
+M-mode with no region that applies to M-mode, nothing can be forbidden, so there it doesn't wait. The region masks
+are decoded into registers too, a cycle after a write to the PMP; the instructions after such a write are fetched
+again, so they never see the old ones. "pmp" proves the answers equal to Hazard3's (pmp_text()).
+
 fetch_queue "lutram": the two-entry fetch queue keeps its instructions in LUT RAM, with a one-bit read
 and write pointer, instead of shifting them through registers. The valid and error bits stay in
 registers, so the fetch unit behaves the same in every cycle ("queue" proves it). It is Hazard3's
@@ -159,7 +167,7 @@ STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
 
 
-BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui")
+BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui", "mcup")
 
 
 def load(name):
@@ -171,7 +179,8 @@ def load(name):
     p.setdefault("fetch_queue", "regs")
     p.setdefault("csr_storage", "regs")
     p.setdefault("irq_ctrl", "stock")
-    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl"}
+    p.setdefault("pmp_check", "stock")
+    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl", "pmp_check"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     if p["base"] not in BASES:
@@ -180,6 +189,7 @@ def load(name):
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
     p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])
     p["zcmp"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_ZCMP"])
+    p["pmp"] = bool(gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"])
     if (p["stages"], p["decode"]) not in ((["F", "X", "M"], "X"), (["F", "D", "X", "M"], "D")):
         sys.exit(f"{name}: stages must be F, X, M with decode in X, or F, D, X, M with decode in D")
     if p["branch_resolve"] not in ("X", "M"):
@@ -208,6 +218,12 @@ def load(name):
         sys.exit(f"{name}: irq_ctrl must be stock or tree")
     if p["irq_ctrl"] == "tree" and not gen_configs.CONFIGS[p["base"]]["EXTENSION_XH3IRQ"]:
         sys.exit(f"{name}: irq_ctrl = tree needs a base with Hazard3's interrupt controller")
+    if p["pmp_check"] not in ("stock", "registered"):
+        sys.exit(f"{name}: pmp_check must be stock or registered")
+    if p["pmp_check"] == "registered" and not (p["pmp"] and p["operand_hold"] == "capture"):
+        sys.exit(f"{name}: pmp_check = registered needs a base with a PMP, and operand_hold = capture")
+    if p["pmp_check"] == "registered" and (gen_configs.CONFIGS[p["base"]]["PMP_MATCH_TOR"] or gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"] > 15):
+        sys.exit(f"{name}: pmp_check = registered supports up to 15 regions, without TOR")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -478,6 +494,9 @@ def four_stage(p, txt):
     head, x = replace_once(txt, mark, "\0", what).split("\0")
     # Exceptions return to the oldest instruction after M: X's, or with X empty, decode's PC.
     x = replace_once(x, "assign m_exception_return_addr = d_pc -", "assign m_exception_return_addr = (dx_vld ? dx_pc : @D_PC@) -", what)
+    if p["pmp"]:  # A write to the PMP refetches what follows it: from X's PC too, not decode's (which Hazard3 uses)
+        x = replace_once(x, "	.debug_dpc_rdata            (debug_dpc_rdata),\n",
+                         "	.debug_dpc_rdata            (dx_vld ? dx_pc : @D_PC@), // where to refetch from\n", what)
     for name in dx_regs:
         x = re.sub(rf"\b{name}\b", dx(name), x)
     x = x.replace("@D_PC@", "d_pc")
@@ -597,6 +616,8 @@ def capture(p, txt):
     # One PC for exceptions. With X empty, dx_pc follows decode's PC a cycle late. That only matters after a
     # flush: otherwise decode's PC doesn't change while X is empty, and only an interrupt can come that early.
     r("(dx_vld ? dx_pc : d_pc) - (","dx_pc - (")
+    if p["pmp"]:
+        r("(dx_vld ? dx_pc : d_pc),", "(dx_pc),")
     un = "dx_uninterruptible" if p["zcmp"] else "d_uninterruptible"
     r(f"(m_delay_irq_entry || {un})",f"(m_delay_irq_entry || {un} || d_flushed)")
     r("reg x_jump_done;\n","// The cycle after a flush, dx_pc isn't the next instruction's PC yet: no interrupts.\nreg d_flushed;\nalways @ (posedge clk or negedge rst_n) begin\n	if (!rst_n)\n		d_flushed <= 1'b1;\n	else\n		d_flushed <= d_flush;\nend\n\nreg x_jump_done;\n")
@@ -985,6 +1006,230 @@ def atomics_operands(txt):
     return txt
 
 
+PMP_UNIT = """\
+// Load/store addresses are checked in time to mask the bus request. Fetch addresses are checked in the
+// fetch's data phase, and a failure becomes a bus error on the instruction.
+wire x_loadstore_pmp_badperm;
+assign x_loadstore_pmp_fail = x_loadstore_pmp_badperm && x_memop_vld && !debug_mode;
+
+generate
+if (1) begin: have_pmp // the name in Hazard3's core, for zh_gen.py equiv
+hazard3_pmp #(
+`include "hazard3_config_inst.vh"
+) pmp (
+	.clk                       (clk),
+	.rst_n                     (rst_n),
+
+	.cfg_addr                  (x_pmp_cfg_addr),
+	.cfg_wen                   (x_pmp_cfg_wen),
+	.cfg_wdata                 (x_pmp_cfg_wdata),
+	.cfg_rdata                 (x_pmp_cfg_rdata),
+
+	.i_addr                    (f_pmp_i_addr),
+	.i_m_mode                  (f_pmp_i_m_mode),
+	.i_kill                    (f_pmp_i_kill),
+
+	.d_addr                    (bus_haddr_d),
+	.d_addr_addend_rs1         (x_rs1_bypass),
+	.d_addr_addend_imm         (d_addr_offs),
+	.d_addr_addend_lspair_offs ({W_ADDR{1'b0}}),
+	.d_m_mode                  (x_mmode_loadstore),
+	.d_write                   (bus_hwrite_d),
+	.d_kill                    (x_loadstore_pmp_badperm)
+);
+end
+endgenerate
+"""
+
+PMP_EDITS = (
+    ("wire x_unaligned_addr = d_memop", """wire              x_loadstore_pmp_fail;
+wire [11:0]       x_pmp_cfg_addr;
+wire              x_pmp_cfg_wen;
+wire [W_DATA-1:0] x_pmp_cfg_wdata;
+wire [W_DATA-1:0] x_pmp_cfg_rdata;
+
+wire x_unaligned_addr = d_memop"""),
+    ("		x_unaligned_addr ||\n		m_trap_enter_soon", "		x_unaligned_addr ||\n		x_loadstore_pmp_fail ||\n		m_trap_enter_soon"),
+    ("m_trap_enter_vld || x_unaligned_addr || x_amo_phase == 3'h4\n", "m_trap_enter_vld || x_unaligned_addr || x_loadstore_pmp_fail || x_amo_phase == 3'h4\n"),
+    ("		end else if (x_unaligned_addr) begin\n", "		end else if (x_unaligned_addr || x_loadstore_pmp_fail) begin\n"),
+    ("// No branch predictor, PMP or triggers in this feature set.", "// No branch predictor or triggers in this feature set."),
+    ("assign f_pmp_i_kill = 1'b0;\n", ""),
+    ("wire x_instr_ret;\n", PMP_UNIT + "\nwire x_instr_ret;\n"),
+    ("	x_csr_write_is_fetch_ordered                             ? EXCEPT_REFETCH ",
+     "	x_loadstore_pmp_fail && (d_memop_is_amo || bus_hwrite_d) ? EXCEPT_STORE_FAULT    :\n"
+     "	x_loadstore_pmp_fail                                     ? EXCEPT_LOAD_FAULT     :\n"
+     "	x_csr_write_is_fetch_ordered                             ? EXCEPT_REFETCH "),
+    ("	.pmp_cfg_addr               (),\n", "	.pmp_cfg_addr               (x_pmp_cfg_addr),\n"),
+    ("	.pmp_cfg_wen                (),\n", "	.pmp_cfg_wen                (x_pmp_cfg_wen),\n"),
+    ("	.pmp_cfg_wdata              (),\n", "	.pmp_cfg_wdata              (x_pmp_cfg_wdata),\n"),
+    ("	.pmp_cfg_rdata              ({W_DATA{1'b0}}),\n", "	.pmp_cfg_rdata              (x_pmp_cfg_rdata),\n"),
+)
+
+
+PMP_WAIT = """\
+wire x_pmp_free;  // nothing can be forbidden now
+wire x_pmp_kill_r, x_pmp_kill_w;
+reg  x_pmp_known; // the two below are for the instruction in X
+reg  x_pmp_bad_r, x_pmp_bad_w;
+assign x_pmp_wait = x_memop_vld && !x_pmp_free && !x_pmp_known;
+wire x_loadstore_pmp_badperm = x_pmp_known && (bus_hwrite_d ? x_pmp_bad_w : x_pmp_bad_r);
+
+always @ (posedge clk or negedge rst_n) begin
+	if (!rst_n)
+		x_pmp_known <= 1'b0;
+	else
+		x_pmp_known <= x_hold && !x_operand_wait && !x_flush;
+end
+always @ (posedge clk) begin
+	x_pmp_bad_r <= x_pmp_kill_r;
+	x_pmp_bad_w <= x_pmp_kill_w;
+end
+"""
+
+PMP_FAST = """\
+// Decoded regions, a cycle after a write to the configuration. Address bits below LO are never compared.
+localparam LO = PMP_GRAIN + 2;
+reg [W_ADDR-1:0]      dec_mask [0:PMP_REGIONS-1];
+reg [W_ADDR-1:0]      dec_addr [0:PMP_REGIONS-1];
+reg [PMP_REGIONS-1:0] dec_on, dec_no_r, dec_no_w, dec_no_x;
+wire [PMP_REGIONS-1:0] on_m = pmpcfg_l | pmpcfg_m; // applies to M-mode as well
+
+always @ (posedge clk) begin: decode_regions
+	integer i;
+	for (i = 0; i < PMP_REGIONS; i = i + 1) begin
+		dec_mask[i] <= have_napot.match_mask[i];
+		dec_addr[i] <= have_napot.match_addr[i];
+	end
+	dec_no_r <= ~pmpcfg_r;
+	dec_no_w <= ~pmpcfg_w;
+	dec_no_x <= ~pmpcfg_x;
+end
+
+wire [PMP_REGIONS-1:0] region_on;
+always @ (posedge clk or negedge rst_n)
+	if (!rst_n)
+		dec_on <= {PMP_REGIONS{1'b0}};
+	else
+		dec_on <= region_on;
+
+// The first matching region decides. Leaves are nodes 16 to 31, and a parent takes its lower child if that matches.
+// After the last region comes one that matches everything: allowed in M-mode only.
+wire [31:0] d_hit, d_no_r, d_no_w, i_hit, i_no_x;
+genvar g;
+for (g = 0; g < PMP_REGIONS; g = g + 1) begin: on
+	assign region_on[g] = pmpcfg_a[g][1];
+end
+for (g = 0; g < 16; g = g + 1) begin: leaf
+	if (g < PMP_REGIONS) begin: region
+		assign d_hit[16 + g]  = dec_on[g] && ~|((d_addr[W_ADDR-1:LO] ^ dec_addr[g][W_ADDR-1:LO]) & dec_mask[g][W_ADDR-1:LO]);
+		assign i_hit[16 + g]  = dec_on[g] && ~|((i_addr[W_ADDR-1:LO] ^ dec_addr[g][W_ADDR-1:LO]) & dec_mask[g][W_ADDR-1:LO]);
+		assign d_no_r[16 + g] = (!d_m_mode || on_m[g]) && dec_no_r[g];
+		assign d_no_w[16 + g] = (!d_m_mode || on_m[g]) && dec_no_w[g];
+		assign i_no_x[16 + g] = (!i_m_mode || on_m[g]) && dec_no_x[g];
+	end else begin: none
+		assign d_hit[16 + g]  = 1'b1;
+		assign i_hit[16 + g]  = 1'b1;
+		assign d_no_r[16 + g] = !d_m_mode;
+		assign d_no_w[16 + g] = !d_m_mode;
+		assign i_no_x[16 + g] = !i_m_mode;
+	end
+end
+for (g = 1; g < 16; g = g + 1) begin: node
+	assign d_hit[g]  = d_hit[2 * g] || d_hit[2 * g + 1];
+	assign i_hit[g]  = i_hit[2 * g] || i_hit[2 * g + 1];
+	assign d_no_r[g] = d_hit[2 * g] ? d_no_r[2 * g] : d_no_r[2 * g + 1];
+	assign d_no_w[g] = d_hit[2 * g] ? d_no_w[2 * g] : d_no_w[2 * g + 1];
+	assign i_no_x[g] = i_hit[2 * g] ? i_no_x[2 * g] : i_no_x[2 * g + 1];
+end
+
+assign d_kill_r = d_no_r[1];
+assign d_kill_w = d_no_w[1];
+assign i_kill = i_no_x[1];
+assign d_free = d_m_mode && ~|(region_on & on_m);
+
+"""
+
+
+def pmp_source():
+    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_pmp.v")) as f:
+        return f.read()
+
+
+def pmp_text(p=None):
+    """Hazard3's PMP with pmp_check = registered."""
+    txt = pmp_source()
+    what = "hazard3_pmp.v changed: review pmp_text()"
+    txt = replace_once(txt, "	input  wire              d_write,\n	output wire              d_kill\n",
+                       "	output wire              d_free,   // no load or store can be forbidden now\n"
+                       "	output wire              d_kill_r, // forbidden as a load\n"
+                       "	output wire              d_kill_w  // forbidden as a store\n", what)
+    txt = replace_once(txt, "assign i_kill = 1'b0;\nassign d_kill = 1'b0;\n",
+                       "assign i_kill = 1'b0;\nassign d_free = 1'b1;\nassign d_kill_r = 1'b0;\nassign d_kill_w = 1'b0;\n", what)
+    # The matching and permission logic goes; the mask decoder stays.
+    a, b = "	// We check only the least-addressed byte of each access.", "// ----------------------------------------------------------------------------\n// Decode permissions from matches\n"
+    last = "assign i_kill =	(!i_m_mode || i_l || i_m) && !i_x;\n\n"
+    assert txt.count(a) == txt.count(b) == txt.count(last) == 1, what
+    txt = txt[:txt.index(a)] + "end\n\n" + PMP_FAST + txt[txt.index(last) + len(last):]
+    for old in ("""wire [PMP_REGIONS-1:0] d_match_napot;
+wire [PMP_REGIONS-1:0] i_match_napot;
+wire [PMP_REGIONS-1:0] d_match_tor;
+wire [PMP_REGIONS-1:0] i_match_tor;
+
+""", """	reg [PMP_REGIONS-1:0] d_match_napot_r;
+	reg [PMP_REGIONS-1:0] i_match_napot_r;
+
+	assign d_match_napot = d_match_napot_r;
+	assign i_match_napot = i_match_napot_r;
+
+"""):
+        txt = replace_once(txt, old, "", what)
+    return "// Generated by gen/zh_gen.py from Hazard3's hazard3_pmp.v (pmp_check = registered)\n" + txt
+
+
+PMP_RELATION = """
+// The cycle after a write to a region or after reset: the core uses no answer then, as it fetches again.
+reg fresh;
+always @ (posedge clk or negedge rst_n)
+	if (!rst_n) fresh <= 1'b1; else fresh <= cfg_wen && cfg_addr != 12'hbd0;
+always @ (*) if (rst_n) begin
+	assert (gold_grain_ok);
+	assert (fresh || gate_dec == gold_dec);
+	assert (fresh || gate_i_kill == gold_i_kill);
+	assert (fresh || (d_write ? gate_d_kill_w : gate_d_kill_r) == gold_d_kill);
+	assert (!(gate_d_free && gold_d_kill));
+end
+"""
+
+
+def pmp_equal(name, mutate=None):
+    """Prove the answers of the generated PMP equal to Hazard3's, except in the cycle after a change."""
+    p = build(name)
+    if p["pmp_check"] != "registered":
+        sys.exit(f"{name}: uses Hazard3's own PMP")
+    n = gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"]
+    b = "have_pmp."
+
+    def dec(mask, addr, on, r, w, x):
+        return dict(dec=(n * 68, "{" + ", ".join([f"{b}{mask}[{i}], {b}{addr}[{i}]" for i in range(n)] + [on, r, w, x]) + "}"))
+    # What a grain above 0 rules out: 4-byte regions, and address bits below it that are 0
+    grain = gen_configs.CONFIGS[p["base"]]["PMP_GRAIN"]
+    ok = [f"{b}pmpcfg_a[{i}] != 2'b10" for i in range(n) if grain > 0] + [f"&{b}pmpaddr[{i}][{grain - 2}:0]" for i in range(n) if grain > 1]
+    return unit_equal(
+        p, "hazard3_pmp", pmp_source(), pmp_text(p),
+        [f"{b}pmpcfg_{x}" for x in "lxwrm"] + [f"{b}pmpcfg_a[{i}]" for i in range(n)] + [f"{b}pmpaddr[{i}]" for i in range(n)],
+        dict(grain_ok=(1, " && ".join(ok) or "1'b1"), **dec("have_napot.match_mask", "have_napot.match_addr", "{" + ", ".join(f"{b}pmpcfg_a[{i}][1]" for i in reversed(range(n))) + "}",
+            f"~{b}pmpcfg_r", f"~{b}pmpcfg_w", f"~{b}pmpcfg_x")),
+        dec("dec_mask", "dec_addr", b + "dec_on", b + "dec_no_r", b + "dec_no_w", b + "dec_no_x"), PMP_RELATION,
+        unchecked=["i_kill", "d_kill"], mutate=mutate, defer=True)
+
+
+def pmp(txt):
+    """Add memory protection to the three-stage core with atomics."""
+    for old, new in PMP_EDITS:
+        txt = replace_once(txt, old, new, "core template changed: review PMP_EDITS")
+    return txt
+
+
 def own_csrs(p):
     """Whether the core needs a generated hazard3_csr.v."""
     return p["csr_storage"] == "lutram" or p["irq_ctrl"] == "tree"
@@ -1011,6 +1256,8 @@ def core_text(p):
         txt = muldiv(p, txt)
     if p["a"]:
         txt = atomics(p, txt)
+    if p["pmp"]:
+        txt = pmp(txt)
     if p["zcmp"]:
         txt = zcmp(p, txt)
     if "D" in p["stages"]:
@@ -1038,6 +1285,17 @@ def core_text(p):
         txt = replace_once(txt, "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n",
                            "	.write_is_fetch_ordered     (x_csr_write_is_fetch_ordered),\n"
                            "	.irq_busy                   (irq_busy),\n", what)
+    if p["pmp_check"] == "registered":
+        what = "core changed: review PMP_WAIT"
+        i = txt.index("wire x_stall_on_raw =\n")
+        j = txt.index(";\n", i) + 2
+        txt = (txt[:i] + "wire x_pmp_wait; // a load or store waits for its PMP check\n\n" +
+               txt[i:j].replace("wire x_stall_on_raw", "wire x_operand_wait") +
+               "\nwire x_stall_on_raw = x_operand_wait || x_pmp_wait;\n" + txt[j:])
+        txt = replace_once(txt, "wire x_loadstore_pmp_badperm;\n", PMP_WAIT, what)
+        txt = replace_once(txt, "	.d_write                   (bus_hwrite_d),\n	.d_kill                    (x_loadstore_pmp_badperm)\n",
+                           "	.d_free                    (x_pmp_free),\n	.d_kill_r                  (x_pmp_kill_r),\n"
+                           "	.d_kill_w                  (x_pmp_kill_w)\n", what)
     return txt
 
 
@@ -1388,7 +1646,8 @@ def build(name):
         os.remove(monitor)
     for own, module, text in ((p["fetch_queue"] == "lutram", "hazard3_frontend.v", lambda p: frontend_text()),
                               (own_csrs(p), "hazard3_csr.v", csr_text),
-                              (p["irq_ctrl"] == "tree", "hazard3_irq_ctrl.v", irq_ctrl_text)):
+                              (p["irq_ctrl"] == "tree", "hazard3_irq_ctrl.v", irq_ctrl_text),
+                              (p["pmp_check"] == "registered", "hazard3_pmp.v", pmp_text)):
         path = os.path.join(os.path.dirname(core_path(p["config"])), module)
         if own:
             write(path, text(p))
@@ -1500,11 +1759,13 @@ endmodule
 """
 
 
-def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, extra=(), unchecked=(), mutate=None, params=None):
+def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, extra=(), unchecked=(), mutate=None, params=None, defer=False, inner=()):
     """Prove a generated module equal to Hazard3's, by induction. same: registers both have.
     gold_state, gate_state: {name: (width, expression)} of the others, for the relation to use as gold_<name>,
     gate_<name>. unchecked: outputs that the relation compares itself. mutate: (old, new) in the
-    generated module, to check that the proof can fail. params: other parameters than the config's."""
+    generated module, to check that the proof can fail. params: other parameters than the config's.
+    defer: elaborate only with the config's parameters (the modules' defaults leave out what is compared).
+    inner: registers inside units that both modules instantiate, proven equal as well."""
     import zh_flow
     tag = "".join(f"_{k}_{v}" for k, v in (params or {}).items() if isinstance(v, int))
     cfg = p["config"] + tag
@@ -1542,10 +1803,10 @@ def unit_equal(p, module, gold, gate, same, gold_state, gate_state, relation, ex
         write(os.path.join(out, name + ".v"), txt)
     files = " ".join([os.path.join(out, n + ".v") for n in ("gold", "gate", "miter")] +
                      [os.path.join(zh_flow.H3HDL, n) for n in extra])
-    ys = (f"{zh_flow.read_verilog_cmd(cfg)} -formal {files}\n"
+    ys = (f"{zh_flow.read_verilog_cmd(cfg)} -formal {'-defer ' if defer else ''}{files}\n"
           "hierarchy -check -top zh_miter\nproc\nflatten\nopt_clean\nmemory\nopt -full\nasync2sync\n"
           f"chformal -lower\nopt_clean\nselect -assert-min {len(outs) + 1} t:$assert\n"
-          "sat -tempinduct -prove-asserts -set-assumes -maxsteps 8 -verify zh_miter\n")
+          "sat -tempinduct -prove-asserts " + "".join(f"-prove \\gold.{x} \\gate.{x} " for x in inner) + "-set-assumes -maxsteps 8 -verify zh_miter\n")
     with open(os.path.join(out, "prove.ys"), "w") as f:
         f.write(ys)
     r = subprocess.run([zh_flow.YOSYS, "-q", "-l", os.path.join(out, "prove.log"), "-s", os.path.join(out, "prove.ys")],
@@ -1592,7 +1853,8 @@ def queue(name, mutate=None):
         dict(vld=(2, "{fifo_valid[1], fifo_valid[0]}"), pending=(2, "pending_fetches"), flushing=(2, "ctr_flush_pending"),
              hold=(1, "mem_addr_hold"), q0=(32, "fifo_mem[0]"), q1=(32, "fifo_mem[1]")),
         dict(wptr=(1, "fifo_wptr"), rptr=(1, "fifo_rptr"), q0=(32, "fifo_ram[0]"), q1=(32, "fifo_ram[1]")),
-        QUEUE_RELATION, extra=["hazard3_instr_decompress.v"], mutate=mutate)
+        QUEUE_RELATION, extra=["hazard3_instr_decompress.v"], mutate=mutate,
+        inner=["have_decompress.decomp.have_uop_ctr.uop_ctr_r"] if gen_configs.CONFIGS[p["base"]].get("EXTENSION_ZCMP") else ())
 
 
 # The assumptions are what the core guarantees: accesses are gated versions of the *_soon strobes, and
@@ -1642,12 +1904,15 @@ def csr(name, mutate=None):
         gate.update({f"{c}_l": (32, f"csr_ram[{4 + k}]"), f"{c}_h": (32, f"csr_ram[{6 + k}]"), f"{c}_lo": (6, f"{c}_lo"),
                      f"{c}_inhibit": (1, f"mcountinhibit_{c}")})
         gate.update({f"{c}_{x}": (1, f"{c}_{x}") for x in ("pend_l", "pend_h", "ones")})
+    irq_regs = [f"have_irq_ctrl.irq_ctrl.{x}" for x in (
+        "meiea", "meifa", "meipra", "meicontext_pppreempt", "meicontext_ppreempt", "meicontext_preempt", "meicontext_noirq",
+        "meicontext_irq", "meicontext_mreteirq")] if gen_configs.CONFIGS[p["base"]].get("EXTENSION_XH3IRQ") else []
     return unit_equal(
         p, "hazard3_csr", csr_source(), csr_text(dict(p, irq_ctrl="stock")), same,
         dict(scratch=(32, "mscratch"), cy=(64, "{mcycleh, mcycle}"), ir=(64, "{minstreth, minstret}")), gate, CSR_RELATION,
         extra=["hazard3_irq_ctrl.v", "arith/hazard3_onehot_encode.v", "arith/hazard3_onehot_priority.v",
                "arith/hazard3_onehot_priority_dynamic.v", "arith/hazard3_priority_encode.v"],
-        unchecked=["rdata", "pmp_cfg_wdata", "trig_cfg_wdata"], mutate=mutate)
+        unchecked=["rdata", "pmp_cfg_wdata", "trig_cfg_wdata"], mutate=mutate, inner=irq_regs)
 
 
 # Hazard3's controller is taken with every interrupt input registered (IRQ_INPUT_BYPASS = 0). While choosing, the
@@ -1685,7 +1950,7 @@ def irq(name, mutate=None, num=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "equiv", "queue", "csr", "irq", "list"])
+    ap.add_argument("cmd", choices=["build", "equiv", "queue", "csr", "irq", "pmp", "list"])
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.cmd == "list":
@@ -1697,7 +1962,7 @@ def main():
         return
     if not a.names:
         ap.error("give at least one pipeline name")
-    ok = [dict(build=build, equiv=equiv, queue=queue, csr=csr, irq=irq)[a.cmd](n) for n in a.names]
+    ok = [dict(build=build, equiv=equiv, queue=queue, csr=csr, irq=irq, pmp=pmp_equal)[a.cmd](n) for n in a.names]
     sys.exit(0 if all(ok) else 1)
 
 

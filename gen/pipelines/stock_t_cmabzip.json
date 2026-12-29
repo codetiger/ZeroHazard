@@ -1,0 +1,14 @@
+{
+  "description": "As stock_t_cmabzi, with the RP2350's memory protection and user mode",
+  "base": "mcup",
+  "stages": ["F", "X", "M"],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "irq_ctrl": "tree",
+  "bypass": {
+    "rs1": ["M", "W"],
+    "rs2": ["M", "W"],
+    "store_data": ["W"]
+  }
+}

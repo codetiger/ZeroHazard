@@ -69,6 +69,10 @@ read. That value is in W the cycle after the write, so a held operand loads it f
 selects are likewise worked out for both cases, with the stall choosing between them at the end.
 The values X uses and the cycle counts are the same as with "reread".
 
+mul (base "mcux"): the chip's hardware multiplier takes about 5 ns, more with the wires to it. "X", as the RP2350's
+Hazard3: the product is ready at the end of X. "M": X's operands go into registers and the product is ready at the
+end of M, so an instruction that needs it at once waits a cycle, as after a load; a store of it doesn't wait.
+
 Stage D (four_stage()): decode and the register file read move ahead of X, with pipeline registers
 dx_* between them. X, M and W are the three-stage core's, working on dx_* instead of decode's outputs,
 so hazards are handled the same way. A jump sent from X flushes the frontend and D, one instruction
@@ -167,7 +171,7 @@ STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
 
 
-BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui", "mcup")
+BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui", "mcup", "mcux")
 
 
 def load(name):
@@ -180,13 +184,15 @@ def load(name):
     p.setdefault("csr_storage", "regs")
     p.setdefault("irq_ctrl", "stock")
     p.setdefault("pmp_check", "stock")
-    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl", "pmp_check"}
+    p.setdefault("mul", "X")
+    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl", "pmp_check", "mul"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     if p["base"] not in BASES:
         sys.exit(f"{name}: base = {p['base']!r} is not supported yet (only {', '.join(BASES)})")
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
+    p["fast_mul"] = bool(gen_configs.CONFIGS[p["base"]]["MUL_FAST"])
     p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])
     p["zcmp"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_ZCMP"])
     p["pmp"] = bool(gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"])
@@ -224,6 +230,8 @@ def load(name):
         sys.exit(f"{name}: pmp_check = registered needs a base with a PMP, and operand_hold = capture")
     if p["pmp_check"] == "registered" and (gen_configs.CONFIGS[p["base"]]["PMP_MATCH_TOR"] or gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"] > 15):
         sys.exit(f"{name}: pmp_check = registered supports up to 15 regions, without TOR")
+    if p["mul"] not in ("X", "M") or p["mul"] == "M" and not p["fast_mul"]:
+        sys.exit(f"{name}: mul must be X, or M with a base that has the fast multiplier")
     if set(p["bypass"]) != set(OPERANDS):
         sys.exit(f"{name}: bypass needs exactly {sorted(OPERANDS)}")
     for op, src in p["bypass"].items():
@@ -645,6 +653,8 @@ assign x_rs2_bypass = x_rdata2;
 
 """+t[j:]
     alu = "dx_aluop == ALUOP_MULDIV ? x_muldiv_result : x_alu_result;" if p["m"] else "x_alu_result;"
+    if p["fast_mul"]:
+        alu = "|MUL_FASTER && x_use_fast_mul ? m_fast_mul_result : " + alu
     if p["a"]:
         alu = "x_amo_phase == 3'h3 ? x_rs2_bypass : x_amo_phase == 3'h1 ? m_result : " + alu
     r("		xm_result <= dx_csr_ren ? x_csr_rdata : " + alu,"		// Store data can come from the instruction ahead; anything else that needs it stalls.\n		xm_result <= dx_csr_ren ? x_csr_rdata : x_rs2_hit_xm ? m_result : " + alu)
@@ -835,6 +845,52 @@ def muldiv(p, txt):
     txt = replace_once(txt, "// Branch handling\n", MULDIV + "// Branch handling\n", what)
     return replace_once(txt, "xm_result <= d_csr_ren ? x_csr_rdata : x_alu_result;",
                         "xm_result <= d_csr_ren ? x_csr_rdata : d_aluop == ALUOP_MULDIV ? x_muldiv_result : x_alu_result;", what)
+
+
+# Hazard3's fast multiplier (MUL_FAST): one hardware multiply, which gives its result at the end of X (MUL_FASTER), or
+# registers its operands and gives it in M; then an instruction that needs it waits for a cycle, as after a load.
+FAST_MUL = """\
+wire [W_DATA-1:0] m_fast_mul_result;
+wire x_use_fast_mul = d_aluop == ALUOP_MULDIV && (
+	d_mulop == M_OP_MUL || d_mulop == M_OP_MULH || d_mulop == M_OP_MULHU || d_mulop == M_OP_MULHSU
+);
+
+"""
+FAST_MUL_UNIT = """\
+if (1) begin: has_fast_mul
+wire x_issue_fast_mul = x_use_fast_mul && |d_rd && !x_stall && !MUL_FASTER;
+
+hazard3_mul_fast #(
+`include "hazard3_config_inst.vh"
+) mul_fast (
+	.clk        (clk),
+	.rst_n      (rst_n),
+	.op         (d_mulop),
+	.op_vld     (x_issue_fast_mul),
+	.op_a       (x_rs1_bypass),
+	.op_b       (x_rs2_bypass),
+	.result     (m_fast_mul_result),
+	.result_vld (m_fast_mul_result_vld)
+);
+end
+end
+endgenerate
+"""
+
+
+def fast_mul(txt):
+    """Add the fast multiplier to the three-stage core with multiply/divide (and atomics)."""
+    what = "MULDIV or the core template changed: review fast_mul()"
+    txt = replace_once(txt, "// Multiply/divide\n\nwire [W_DATA-1:0] x_muldiv_result;\n",
+                       "// Multiply/divide\n\nwire [W_DATA-1:0] x_muldiv_result;\n" + FAST_MUL, what)
+    txt = replace_once(txt, "wire x_muldiv_op_vld = d_aluop == ALUOP_MULDIV &&\n", "wire x_muldiv_op_vld = d_aluop == ALUOP_MULDIV && !x_use_fast_mul &&\n", what)
+    old = "assign x_stall_muldiv = x_muldiv_op_vld || !x_muldiv_result_vld;\n"
+    txt = replace_once(txt, old + "end\nendgenerate\n", old + "\n" + FAST_MUL_UNIT, what)
+    txt = replace_once(txt, "d_aluop == ALUOP_MULDIV ? x_muldiv_result :",
+                       "|MUL_FASTER && x_use_fast_mul ? m_fast_mul_result : d_aluop == ALUOP_MULDIV ? x_muldiv_result :", what)
+    txt = replace_once(txt, "wire m_generating_result =", "wire m_fast_mul_result_vld;\nwire m_generating_result = m_fast_mul_result_vld ||", what)
+    return replace_once(txt, "	end else begin\n		m_result = xm_result;\n",
+                        "	end else if (m_fast_mul_result_vld) begin\n		m_result = m_fast_mul_result;\n	end else begin\n		m_result = xm_result;\n", what)
 
 
 def muldiv_four_stage(txt):
@@ -1256,6 +1312,8 @@ def core_text(p):
         txt = muldiv(p, txt)
     if p["a"]:
         txt = atomics(p, txt)
+    if p["fast_mul"]:
+        txt = fast_mul(txt)
     if p["pmp"]:
         txt = pmp(txt)
     if p["zcmp"]:
@@ -1635,6 +1693,8 @@ def write(path, txt):
 def build(name):
     p = load(name)
     params = dict(gen_configs.CONFIGS[p["base"]], REDUCED_BYPASS=0, FAST_BRANCHCMP=int(p["fast_branchcmp"]))
+    if p["mul"] == "M":
+        params["MUL_FASTER"] = 0
     write(os.path.join(ROOT, "soc", "configs", "generated", f"cfg_{p['config']}.vh"),
           gen_configs.emit(p["config"], params))
     txt = core_text(p)

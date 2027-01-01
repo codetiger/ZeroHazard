@@ -1,0 +1,28 @@
+{
+  "description": "As stock_qct_cmabzip, with the fast multiplier in X and the faster divider",
+  "base": "mcux",
+  "stages": [
+    "F",
+    "X",
+    "M"
+  ],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "fetch_queue": "lutram",
+  "csr_storage": "lutram",
+  "irq_ctrl": "tree",
+  "bypass": {
+    "rs1": [
+      "M",
+      "W"
+    ],
+    "rs2": [
+      "M",
+      "W"
+    ],
+    "store_data": [
+      "W"
+    ]
+  }
+}

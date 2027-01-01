@@ -16,6 +16,9 @@ every critical path nextpnr reported for the SoC went through them, which put th
 Fmax 20-35% low. pnr and bitstream therefore use a chip database rebuilt from the same
 nextpnr commit and Apicula with only those arcs removed (flow/nextpnr_patch/; the CLEAR/
 PRESET recovery and removal checks stay). --stock-timing uses the shipped database.
+The rebuilt database also gets the delay of the hardware multiplier (MULT36X36, 4.7 ns, from the same
+Gowin data). Without it nextpnr doesn't time paths through the multiplier at all, so Fmax was too high
+for configs with MUL_FAST. Results marked "noasyncq" are from before; designs without a multiplier are the same.
 
 Netlist seeds: abc9's result depends on the order of its input netlist, so one synthesis
 run can be 10% or more off the typical area for the same logic. A netlist seed gives all
@@ -55,8 +58,9 @@ NEXTPNR = os.path.join(OSS, "nextpnr-himbaechel")
 GOWIN_PACK = os.path.join(OSS, "gowin_pack")
 GOWIN_PLL = os.path.join(OSS, "gowin_pll")
 
-CHIPDB_ZH = os.path.join(ROOT, "tools", "chipdb", "chipdb-GW2A-18C-noasyncq.bin")
-CHIPDB_PATCH = os.path.join(ROOT, "flow", "nextpnr_patch", "gowin_no_async_q_arc.diff")
+TIMING_MODEL = "noasyncq-mult"
+CHIPDB_ZH = os.path.join(ROOT, "tools", "chipdb", f"chipdb-GW2A-18C-{TIMING_MODEL}.bin")
+CHIPDB_PATCHES = [os.path.join(ROOT, "flow", "nextpnr_patch", f) for f in ("gowin_no_async_q_arc.diff", "gowin_mult36x36.diff")]
 STOCK_TIMING = False
 
 DEVICE = "GW2AR-LV18QN88C8/I7"
@@ -130,7 +134,7 @@ def versions(config=None):
         "generated_core_sha256": sha256(generated_core(config)) if config and generated_core(config) else None,
         "generated_units_sha256": generated_units_sha256(config),
         "device": DEVICE,
-        "timing_model": "stock" if STOCK_TIMING else "noasyncq",
+        "timing_model": "stock" if STOCK_TIMING else TIMING_MODEL,
         "chipdb_sha256": None if STOCK_TIMING else sha256(CHIPDB_ZH),
     }
 
@@ -180,9 +184,9 @@ def cmd_chipdb(args):
     shipped = os.path.join(os.path.dirname(OSS), "share", "nextpnr", "himbaechel", "gowin", f"chipdb-{FAMILY}.bin")
     if sha256(build("stock")) != sha256(shipped):
         sys.exit("regenerated stock chip database differs from the shipped one: not patching")
-    subprocess.run(["git", "-C", src, "apply", CHIPDB_PATCH], check=True)
+    subprocess.run(["git", "-C", src, "apply", *CHIPDB_PATCHES], check=True)
     try:
-        out = build("noasyncq")
+        out = build(TIMING_MODEL)
     finally:
         subprocess.run(["git", "-C", src, "checkout", "-q", "--", "."], check=True)
     os.makedirs(os.path.dirname(CHIPDB_ZH), exist_ok=True)

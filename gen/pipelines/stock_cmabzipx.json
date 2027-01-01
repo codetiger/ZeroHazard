@@ -1,0 +1,25 @@
+{
+  "description": "As stock_cmabzip, with the fast multiplier in X and the faster divider",
+  "base": "mcux",
+  "stages": [
+    "F",
+    "X",
+    "M"
+  ],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "bypass": {
+    "rs1": [
+      "M",
+      "W"
+    ],
+    "rs2": [
+      "M",
+      "W"
+    ],
+    "store_data": [
+      "W"
+    ]
+  }
+}

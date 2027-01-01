@@ -95,6 +95,10 @@ MCUP = dict(
     PMP_HARDWIRED_CFG="{8'h1f, 8'h1f, 8'h1f, {8{8'h00}}}",
 )
 
+# MCUP plus the RP2350's fast multiply (the chip's hardware multiplier) and two-bit-per-cycle divide: the next step
+# from mcup to full (gen/zh_gen.py).
+MCUX = dict(MCUP, MULDIV_UNROLL=2, MUL_FAST=1, MUL_FASTER=1, MULH_FAST=1)
+
 # Full: RP2350 (datasheet Table 387).
 FULL = dict(
     MIN,
@@ -118,7 +122,7 @@ FULL = dict(
     FAST_BRANCHCMP=1, BRANCH_PREDICTOR=1,
 )
 
-CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "mcuz": MCUZ, "mcui": MCUI, "mcup": MCUP, "full": FULL}
+CONFIGS = {"min": MIN, "minc": MINC, "mcu": MCU, "mcua": MCUA, "mcub": MCUB, "mcuz": MCUZ, "mcui": MCUI, "mcup": MCUP, "mcux": MCUX, "full": FULL}
 
 # GCC -march for each config's binaries (same binaries on every core).
 # All but full list zifencei only so GCC finds a multilib (the toolchain has none for
@@ -134,6 +138,7 @@ MARCH = {
     "mcuz": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "mcui": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "mcup": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
+    "mcux": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
     "full": "rv32ima_zca_zcb_zcmp_zicsr_zifencei_zba_zbb_zbkb_zbs",
 }
 

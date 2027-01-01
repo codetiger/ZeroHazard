@@ -1,0 +1,20 @@
+diff --git a/himbaechel/uarch/gowin/gowin_arch_gen.py b/himbaechel/uarch/gowin/gowin_arch_gen.py
+index 7100d275..e4395ff9 100644
+--- a/himbaechel/uarch/gowin/gowin_arch_gen.py
++++ b/himbaechel/uarch/gowin/gowin_arch_gen.py
+@@ -2087,6 +2087,15 @@ def create_timing_info(chip: Chip, db: chipdb.Device):
+                         dp.add_setup_hold("CLKB", sig, ClockEdge.RISING, group_to_timingvalue(arc[f"clkb_{sig.lower()}_set"]), group_to_timingvalue(arc[f"clkb_{sig.lower()}_hold"]))
+ 
+ 
++            elif group == "mult36x36":
++                # Without its registers, as Yosys uses it. The signs get the data's delay: the database's 0.5 ns
++                # for them is less than what every other path through the same adders takes.
++                mult = tmg.add_cell_variant(speed, "MULT36X36")
++                for inp, tmg_group in [(f"{s}[{i}]", f"mdi{s.lower()}_mout") for s in "AB" for i in range(36)] + \
++                                      [("ASIGN", "mdia_mout"), ("BSIGN", "mdib_mout")]:
++                    delay = group_to_timingvalue(arc[tmg_group])
++                    for out in range(72):
++                        mult.add_comb_arc(inp, f"DOUT{out}", delay)
+             elif group == "fanout":
+                 pass # handled in "wire"
+             elif group == "glbsrc":

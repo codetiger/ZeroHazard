@@ -30,14 +30,15 @@ sys.path.insert(0, os.path.join(ROOT, "soc", "configs"))
 sys.path.insert(0, os.path.join(ROOT, "sw", "bench"))
 import gen_configs  # noqa: E402
 import benchmarks  # noqa: E402
+from hazard3 import H3  # noqa: E402
 
 TOOLBIN = os.path.join(ROOT, "tools", "riscv", "bin")
 GCC = os.path.join(TOOLBIN, "riscv32-unknown-elf-gcc")
 OBJCOPY = os.path.join(TOOLBIN, "riscv32-unknown-elf-objcopy")
 OBJDUMP = os.path.join(TOOLBIN, "riscv32-unknown-elf-objdump")
 NM = os.path.join(TOOLBIN, "riscv32-unknown-elf-nm")
-H3COMMON = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "common")
-RVCPP = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "rvcpp", "rvcpp")
+H3COMMON = os.path.join(H3, "test", "sim", "common")
+RVCPP = os.path.join(H3, "test", "sim", "rvcpp", "rvcpp")
 ZHB = os.path.join(ROOT, "sw", "bench", "zhb")
 LDSCRIPT = os.path.join(ROOT, "sw", "common", "zh_memmap.ld")
 BUILD = os.path.join(ROOT, "sw", "bench", "build")

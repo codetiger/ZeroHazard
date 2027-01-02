@@ -7,7 +7,7 @@
 # Output: build/<CONFIG>/Vzh_soc
 
 ROOT        := $(abspath ../..)
-H3          := $(ROOT)/third_party/Hazard3/hdl
+H3          := $(ROOT)/../Hazard3/hdl
 CFGDIR      := $(ROOT)/soc/configs/generated
 RTL         := $(ROOT)/soc/rtl
 CONFIG      ?= min_rb0_fbc1
@@ -43,7 +43,7 @@ VFLAGS := --cc --exe --build -j 0 -O3 --top-module zh_soc \
 	-Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN \
 	-DZH_SIM -DZH_CONFIG=\"cfg_$(CONFIG).vh\" \
 	-GCLKS_PER_BIT=$(CLKS_PER_BIT) -GRAM_AW=$(RAM_AW) \
-	$(GEN_INC) -I$(H3) -I$(CFGDIR) -I$(ROOT)/soc/configs/ref -I$(ROOT)/third_party/Hazard3/test/sim/tb_common/hdl \
+	$(GEN_INC) -I$(H3) -I$(CFGDIR) -I$(ROOT)/soc/configs/ref -I$(ROOT)/../Hazard3/test/sim/tb_common/hdl \
 	--x-initial unique --x-assign unique \
 	-CFLAGS "-O2 -std=c++17 -DCLKS_PER_BIT=$(CLKS_PER_BIT)"
 ifeq ($(TRACE),1)

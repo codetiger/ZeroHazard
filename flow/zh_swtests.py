@@ -26,10 +26,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "soc", "configs"))
+sys.path.insert(0, os.path.dirname(__file__))
 import gen_configs  # noqa: E402
+from hazard3 import H3  # noqa: E402
 
-TESTDIR = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "sw_testcases")
-COMMON = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "common")
+TESTDIR = os.path.join(H3, "test", "sim", "sw_testcases")
+COMMON = os.path.join(H3, "test", "sim", "common")
 CROSS = os.path.join(ROOT, "tools", "riscv", "bin", "riscv32-unknown-elf-")
 LDSCRIPT = os.path.join(ROOT, "sw", "common", "zh_memmap.ld")
 BIN2HEX = os.path.join(ROOT, "sw", "common", "bin2hex.py")
@@ -93,7 +95,7 @@ def config_params(cfg):
     """Integer localparams of a config header (generated, or the upstream reference)."""
     ref = os.path.join(ROOT, "soc", "configs", "ref", f"cfg_{cfg}.vh")
     if cfg == "upstream_default":
-        path = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "tb_common", "hdl", "config_default.vh")
+        path = os.path.join(H3, "test", "sim", "tb_common", "hdl", "config_default.vh")
     else:
         path = ref if os.path.exists(ref) else os.path.join(ROOT, "soc", "configs", "generated", f"cfg_{cfg}.vh")
     p = {}

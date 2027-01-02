@@ -28,9 +28,10 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "soc", "configs"))
 sys.path.insert(0, os.path.dirname(__file__))
 import gen_configs  # noqa: E402
+from hazard3 import H3  # noqa: E402
 import zh_swtests  # noqa: E402  (config_params, model build)
 
-AT = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "riscv-compliance", "riscv-arch-test")
+AT = os.path.join(H3, "test", "sim", "riscv-compliance", "riscv-arch-test")
 SUITE = os.path.join(AT, "riscv-test-suite", "rv32i_m")
 AT_ENV = os.path.join(AT, "riscv-test-suite", "env")
 SPIKE_ENV = os.path.join(AT, "riscof-plugins", "rv32", "spike_simple", "env")

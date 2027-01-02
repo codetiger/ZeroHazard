@@ -3,7 +3,7 @@
 # Produces $(OUT)/$(APP).elf/.bin/.hex/.dis. The same binary runs on every core.
 
 ROOT     := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
-H3SIM    := $(ROOT)/third_party/Hazard3/test/sim/common
+H3SIM    := $(ROOT)/../Hazard3/test/sim/common
 TOOLBIN  := $(ROOT)/tools/riscv/bin
 CROSS    ?= $(TOOLBIN)/riscv32-unknown-elf-
 MARCH    ?= rv32i_zicsr_zifencei

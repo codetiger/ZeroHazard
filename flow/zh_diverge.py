@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zh_board as zb  # noqa: E402
 import zh_debug as zd  # noqa: E402
 import numpy as np  # noqa: E402
+from hazard3 import H3  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # Patched rvcpp whose trace lists every GPR an instruction writes (Zcmp push/pop write
@@ -105,7 +106,7 @@ CSRRCI_TDATA1_EXEC = (0x7A1 << 20) | (4 << 15) | (7 << 12) | 0x73  # csrrci x0, 
 CSRRSI_TDATA1_EXEC = (0x7A1 << 20) | (4 << 15) | (6 << 12) | 0x73  # csrrsi x0, tdata1, 4 (execute on)
 
 
-RVCPP_STOCK = os.path.join(ROOT, "third_party", "Hazard3", "test", "sim", "rvcpp", "rvcpp")
+RVCPP_STOCK = os.path.join(H3, "test", "sim", "rvcpp", "rvcpp")
 
 
 def ref_ram(binf, n_instr):

@@ -1,7 +1,7 @@
 # CoreMark (Hazard3's barebones port) for the ZeroHazard SoC.
 #   make MARCH=<march> ITERATIONS=<n> OUT=build/<cfg>
 # Timing uses mcycle; CoreMark/MHz = ITERATIONS * 1e6 / "Total ticks".
-CM          := $(abspath ../../third_party/Hazard3/test/sim/coremark/dist)
+CM          := $(abspath ../../../Hazard3/test/sim/coremark/dist)
 ITERATIONS  ?= 10
 APP         := coremark
 SRCS        := $(CM)/core_list_join.c $(CM)/core_main.c $(CM)/core_matrix.c \

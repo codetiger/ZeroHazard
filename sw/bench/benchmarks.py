@@ -19,10 +19,14 @@ One entry per benchmark program. Fields:
 """
 import glob
 import os
+import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "flow"))
+from hazard3 import H3  # noqa: E402
+
 TP = os.path.join(ROOT, "third_party")
-H3SIM = os.path.join(TP, "Hazard3", "test", "sim")
+H3SIM = os.path.join(H3, "test", "sim")
 BENCH = os.path.join(ROOT, "sw", "bench")
 TACLE = os.path.join(TP, "bench", "tacle-bench", "bench")
 POLY = os.path.join(TP, "bench", "polybench")

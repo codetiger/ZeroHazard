@@ -13,8 +13,7 @@ __pycache__/
 *.fst
 
 # Upstream checkouts and copies of upstream files
-/third_party/*
-!/third_party/Hazard3
+/third_party/
 /tools/rvcpp_zh/
 /sw/bench/dhrystone/dhrystone.c
 /sw/bench/dhrystone/dhrystone.h

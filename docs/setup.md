@@ -4,13 +4,13 @@ Upstream code, tools and generated files are not in git. Run these from the repo
 
 ## Hazard3
 
-`third_party/Hazard3` is a submodule: the `stable` branch of [my fork](https://github.com/codetiger/Hazard3), which is upstream commit `8af9929` plus [one commit per fix](https://github.com/codetiger/Hazard3/compare/8af9929...stable).
+Clone [my fork](https://github.com/codetiger/Hazard3) next to this repo, as `../Hazard3`. Its `stable` branch is upstream commit `8af9929` plus [one commit per fix](https://github.com/codetiger/Hazard3/compare/8af9929...stable).
 
 ```sh
-git submodule update --init --recursive third_party/Hazard3
+git clone --recurse-submodules https://github.com/codetiger/Hazard3.git ../Hazard3
 ```
 
-To change Hazard3, commit and push on `stable`, then commit the new submodule version here.
+`flow/hazard3.py` records the commit this version of ZeroHazard was tested with, and the scripts warn if the clone is at another one. To change Hazard3, commit and push on `stable`, run the checks, then update the commit there.
 
 ## Upstream sources
 
@@ -26,13 +26,13 @@ To change Hazard3, commit and push on `stable`, then commit the new submodule ve
 
 ```sh
 # Reference simulator, and the copy with extra tracing used by flow/zh_diverge.py
-cp -R third_party/Hazard3/test/sim/rvcpp tools/rvcpp_zh
+cp -R ../Hazard3/test/sim/rvcpp tools/rvcpp_zh
 patch -d tools/rvcpp_zh -p1 < flow/rvcpp_trace.diff
-make -C third_party/Hazard3/test/sim/rvcpp
+make -C ../Hazard3/test/sim/rvcpp
 make -C tools/rvcpp_zh
 
 # Dhrystone (util.c and util.h in sw/bench/dhrystone are ours)
-cp third_party/Hazard3/test/sim/dhrystone/src/dhrystone{.c,.h,_main.c} sw/bench/dhrystone/
+cp ../Hazard3/test/sim/dhrystone/src/dhrystone{.c,.h,_main.c} sw/bench/dhrystone/
 
 # Core configs
 python3 soc/configs/gen_configs.py

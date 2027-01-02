@@ -40,8 +40,10 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, os.path.dirname(__file__))
+from hazard3 import H3  # noqa: E402
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-H3 = os.path.join(ROOT, "third_party", "Hazard3")
 H3HDL = os.path.join(H3, "hdl")
 CFGDIR = os.path.join(ROOT, "soc", "configs", "generated")
 RTL = os.path.join(ROOT, "soc", "rtl")
@@ -120,7 +122,7 @@ def versions(config=None):
         except Exception as e:  # noqa: BLE001
             return f"unavailable: {e}"
     h3 = subprocess.run(["git", "-C", H3, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    # Hazard3 is a submodule with our fixes committed. Record anything uncommitted, too.
+    # Record anything uncommitted in Hazard3, too.
     import hashlib
     diff = subprocess.run(["git", "-C", H3, "diff", "HEAD", "--", "hdl"], capture_output=True).stdout
     changed = subprocess.run(["git", "-C", H3, "diff", "--name-only", "HEAD", "--", "hdl"],

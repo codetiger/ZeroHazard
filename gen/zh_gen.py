@@ -156,6 +156,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "soc", "configs"))
 sys.path.insert(0, os.path.join(ROOT, "flow"))
 import gen_configs  # noqa: E402
+from hazard3 import H3  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPES = os.path.join(HERE, "pipelines")
@@ -853,7 +854,7 @@ def monitor_text(p):
     is in X; here that request belongs to the instruction ahead.
     Stage D: the instruction in X is in dx_*, not in the frontend's CIR, and only a request made by
     X itself is its jump. The target of an early jump travels from D with its instruction."""
-    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_rvfi_monitor.vh")) as f:
+    with open(os.path.join(H3, "hdl", "hazard3_rvfi_monitor.vh")) as f:
         txt = f.read()
     what = "hazard3_rvfi_monitor.vh changed: review monitor_text()"
     if "D" in p["stages"]:
@@ -1338,7 +1339,7 @@ assign d_free = d_m_mode && ~|(region_on & on_m);
 
 
 def pmp_source():
-    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_pmp.v")) as f:
+    with open(os.path.join(H3, "hdl", "hazard3_pmp.v")) as f:
         return f.read()
 
 
@@ -1514,7 +1515,7 @@ end
 
 
 def frontend_source():
-    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_frontend.v")) as f:
+    with open(os.path.join(H3, "hdl", "hazard3_frontend.v")) as f:
         return f.read()
 
 
@@ -1655,7 +1656,7 @@ end
 
 
 def csr_source():
-    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_csr.v")) as f:
+    with open(os.path.join(H3, "hdl", "hazard3_csr.v")) as f:
         return f.read()
 
 
@@ -1794,7 +1795,7 @@ always @ (*) eirq_highest_priority = best_pri & {4{!meinext_noirq}};
 
 
 def irq_ctrl_source():
-    with open(os.path.join(ROOT, "third_party", "Hazard3", "hdl", "hazard3_irq_ctrl.v")) as f:
+    with open(os.path.join(H3, "hdl", "hazard3_irq_ctrl.v")) as f:
         return f.read()
 
 

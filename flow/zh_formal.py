@@ -41,10 +41,10 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
+from hazard3 import H3  # noqa: E402
 import zh_flow  # noqa: E402  (generated_core)
 import zh_swtests  # noqa: E402  (config_params)
 
-H3 = os.path.join(ROOT, "third_party", "Hazard3")
 H3RF = os.path.join(H3, "test", "formal", "riscv-formal")
 OSS = os.path.expanduser("~/oss-cad-suite/bin")
 MULDIV = ("mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu")
@@ -295,7 +295,7 @@ def patch_monitor(path):
     a 2-byte-aligned target on a core without C), whose encoding was fetched fine. With
     insn = 0, bus_imem fails and the jal/jalr checks can't see the trap. Only C=0 configs
     reach this (x_jump_misaligned is constant 0 with C). Observation logic only: the CPU is
-    unchanged. Applied to the formal copy; third_party is not modified."""
+    unchanged. Applied to the formal copy; Hazard3 is not modified."""
     txt = open(path).read()
     old = """		rvfi_insn_r <= rvfm_m_instr & {32{
 			xm_except != EXCEPT_INSTR_FAULT &&

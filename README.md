@@ -31,7 +31,7 @@ Checking `mcuy` turned up a bug in Hazard3: if fetching the remembered branch fa
 
 ## Baseline
 
-I measured stock Hazard3 using GCC 16.1.0 at `-O2`. The `full` build includes the branch predictor and atomics fixes from [my fork](https://github.com/codetiger/Hazard3/tree/zerohazard), except the return address fix above, which came later; those bugs do not affect `min` or `mcu`. At these clocks, the benchmark results and cycle counts on the board match simulation.
+I measured stock Hazard3 using GCC 16.1.0 at `-O2`. The `full` build includes the branch predictor and atomics fixes from [my fork](https://github.com/codetiger/Hazard3), except the return address fix above, which came later; those bugs do not affect `min` or `mcu`. At these clocks, the benchmark results and cycle counts on the board match simulation.
 
 | Config | ISA | CoreMark/MHz | Board clock |
 |---|---|---|---|

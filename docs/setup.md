@@ -4,13 +4,13 @@ Upstream code, tools and generated files are not in git. Run these from the repo
 
 ## Hazard3
 
-`third_party/Hazard3` is a submodule: the `zerohazard` branch of [my fork](https://github.com/codetiger/Hazard3/tree/zerohazard), which is upstream commit `8af9929` plus one commit per fix. The fork's `stable` branch is upstream, unchanged.
+`third_party/Hazard3` is a submodule: the `stable` branch of [my fork](https://github.com/codetiger/Hazard3), which is upstream commit `8af9929` plus [one commit per fix](https://github.com/codetiger/Hazard3/compare/8af9929...stable).
 
 ```sh
 git submodule update --init --recursive third_party/Hazard3
 ```
 
-To change Hazard3, commit and push on `zerohazard`, then commit the new submodule version here.
+To change Hazard3, commit and push on `stable`, then commit the new submodule version here.
 
 ## Upstream sources
 

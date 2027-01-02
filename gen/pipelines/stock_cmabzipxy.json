@@ -1,0 +1,25 @@
+{
+  "description": "As stock_cmabzipx, with the branch predictor",
+  "base": "mcuy",
+  "stages": [
+    "F",
+    "X",
+    "M"
+  ],
+  "decode": "X",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "bypass": {
+    "rs1": [
+      "M",
+      "W"
+    ],
+    "rs2": [
+      "M",
+      "W"
+    ],
+    "store_data": [
+      "W"
+    ]
+  }
+}

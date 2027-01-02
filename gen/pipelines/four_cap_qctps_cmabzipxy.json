@@ -1,0 +1,32 @@
+{
+  "description": "As four_cap_qctp_cmabzipxy, with operand_swap",
+  "base": "mcuy",
+  "stages": [
+    "F",
+    "D",
+    "X",
+    "M"
+  ],
+  "decode": "D",
+  "branch_resolve": "X",
+  "fast_branchcmp": true,
+  "operand_hold": "capture",
+  "operand_swap": true,
+  "early_jump": "static_ret",
+  "fetch_queue": "lutram",
+  "csr_storage": "lutram",
+  "irq_ctrl": "tree",
+  "pmp_check": "registered",
+  "bypass": {
+    "rs1": [
+      "M",
+      "W"
+    ],
+    "rs2": [
+      "W"
+    ],
+    "store_data": [
+      "W"
+    ]
+  }
+}

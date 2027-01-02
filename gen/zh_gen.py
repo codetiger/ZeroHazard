@@ -32,6 +32,7 @@ Pipeline description (JSON):
   operand_hold    "reread", "hold" or "capture": how X's operands survive a stall (below); default "reread"
   fetch_queue     "regs" (stock) or "lutram": what holds the fetched instructions; default "regs"
   csr_storage     "regs" (stock) or "lutram": what holds the counters and mscratch; default "regs"
+  operand_swap    true: D swaps the operands of add, mul, ... to save a wait (below); default false
   irq_ctrl        "stock" or "tree": Hazard3's interrupt controller or a faster one (below); default "stock"
   bypass          for each operand, the stages whose result it can take directly:
       rs1, rs2    operands read in X, from "M" (instruction ahead) and "W" (two ahead)
@@ -73,6 +74,11 @@ mul (base "mcux"): the chip's hardware multiplier takes about 5 ns, more with th
 Hazard3: the product is ready at the end of X. "M": X's operands go into registers and the product is ready at the
 end of M, so an instruction that needs it at once waits a cycle, as after a load; a store of it doesn't wait.
 
+Branch predictor (base "mcuy"): Hazard3's fetch unit remembers one backward branch and follows it by itself, so a loop
+loses no cycle. Without a stage D the rest is Hazard3's too. With one, the branch is remembered when it jumps, usually
+as a guess from D, and D then passes on a branch that the fetch has followed like one it has guessed itself. Unlike
+Hazard3, a wrong guess does not clear the entry: D would guess the same again.
+
 Stage D (four_stage()): decode and the register file read move ahead of X, with pipeline registers
 dx_* between them. X, M and W are the three-stage core's, working on dx_* instead of decode's outputs,
 so hazards are handled the same way. A jump sent from X flushes the frontend and D, one instruction
@@ -96,6 +102,9 @@ into the operand registers, or into xm_result as store data, wherever the instru
 it; "W" in bypass then means this path. The immediate shares rs2's operand register, and exceptions
 take their return address from X's PC alone, so interrupts wait one cycle after a flush. An early
 return takes its target from the register file's rs1 port instead of a copy of x1.
+
+operand_swap true (with "capture"): rs2 has no path from M, so an instruction waits a cycle if the one ahead makes its rs2.
+Where the operands can change places (add, and, mul, beq, ...) D then swaps them, as rs1 has that path.
 
 Zcmp (base "mcuz"): the frontend turns a push, pop or double move into up to 16 micro-ops, which pass
 through the pipeline like instructions. All but the last keep the PC, don't count as retired and report
@@ -171,7 +180,7 @@ STORE = "(d_memop == MEMOP_SW || d_memop == MEMOP_SH || d_memop == MEMOP_SB)"
 CAPTURE_BYPASS = dict(rs1=["M", "W"], rs2=["W"], store_data=["W"])
 
 
-BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui", "mcup", "mcux")
+BASES = ("min", "minc", "mcu", "mcua", "mcub", "mcuz", "mcui", "mcup", "mcux", "mcuy")
 
 
 def load(name):
@@ -185,7 +194,8 @@ def load(name):
     p.setdefault("irq_ctrl", "stock")
     p.setdefault("pmp_check", "stock")
     p.setdefault("mul", "X")
-    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl", "pmp_check", "mul"}
+    p.setdefault("operand_swap", False)
+    keys = set(p) - {"description", "operand_hold", "early_jump", "fetch_queue", "csr_storage", "irq_ctrl", "pmp_check", "mul", "operand_swap"}
     if keys != want:
         sys.exit(f"{name}: missing {sorted(want - keys)}, unknown {sorted(keys - want)}")
     if p["base"] not in BASES:
@@ -193,6 +203,7 @@ def load(name):
     p["c"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_C"])
     p["m"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_M"])
     p["fast_mul"] = bool(gen_configs.CONFIGS[p["base"]]["MUL_FAST"])
+    p["bp"] = bool(gen_configs.CONFIGS[p["base"]]["BRANCH_PREDICTOR"])
     p["a"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_A"])
     p["zcmp"] = bool(gen_configs.CONFIGS[p["base"]]["EXTENSION_ZCMP"])
     p["pmp"] = bool(gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"])
@@ -230,6 +241,10 @@ def load(name):
         sys.exit(f"{name}: pmp_check = registered needs a base with a PMP, and operand_hold = capture")
     if p["pmp_check"] == "registered" and (gen_configs.CONFIGS[p["base"]]["PMP_MATCH_TOR"] or gen_configs.CONFIGS[p["base"]]["PMP_REGIONS"] > 15):
         sys.exit(f"{name}: pmp_check = registered supports up to 15 regions, without TOR")
+    if p["bp"] and (p["branch_resolve"] == "M" or not p["c"] or "D" in p["stages"] and p["early_jump"] == "none"):
+        sys.exit(f"{name}: the branch predictor needs compressed instructions, branch_resolve = X and, with a stage D, early_jump")
+    if p["operand_swap"] and p["operand_hold"] != "capture":
+        sys.exit(f"{name}: operand_swap needs operand_hold = capture (elsewhere rs2 can have its own path from M)")
     if p["mul"] not in ("X", "M") or p["mul"] == "M" and not p["fast_mul"]:
         sys.exit(f"{name}: mul must be X, or M with a base that has the fast multiplier")
     if set(p["bypass"]) != set(OPERANDS):
@@ -492,9 +507,60 @@ def zcmp(p, txt):
                         "core template changed: review zcmp()")
 
 
+# Branch predictor. (old, new) in the three-stage core: Hazard3's logic.
+BP_THREE = (
+    ("wire              x_branch_cmp = x_branch_cmp_noinvert;\n"
+     "wire              x_branch_was_predicted = 1'b0; // for the RVFI monitor\n"
+     "wire              x_predbranch_refetch = 1'b0;   // for the RVFI monitor\n",
+     "// The fetch has already followed a predicted branch: its condition is inverted and it jumps to the next instruction\n"
+     "wire              x_branch_was_predicted = fd_cir_predbranch[0];\n"
+     "wire              x_branch_cmp = x_branch_cmp_noinvert ^ x_branch_was_predicted;\n\n"
+     "// Only half of a 32-bit instruction is tagged as the predicted branch: decode jumps to the instruction itself\n"
+     "wire              x_predbranch_refetch = !d_starved && fd_cir_is_32bit && ^fd_cir_predbranch;\n"),
+    ("assign x_btb_set = 1'b0;\nassign x_btb_clear = 1'b0;\nassign x_btb_set_src_addr = {W_ADDR{1'b0}};\n"
+     "assign x_btb_set_target_addr = {W_ADDR{1'b0}};\nassign x_btb_set_src_size = 1'b0;\n",
+     "// The predictor remembers the last backward branch taken. A refetch must clear it, or it repeats for ever.\n"
+     "assign x_btb_set = x_jump_req_unchecked && d_addr_offs[W_ADDR - 1] && !x_branch_was_predicted &&\n"
+     "	(d_branchcond == BCOND_NZERO || d_branchcond == BCOND_ZERO);\n"
+     "assign x_btb_clear = d_fence_i || (m_trap_enter_vld && m_trap_enter_rdy) ||\n"
+     "	|fd_cir_predbranch && x_jump_req_unchecked;\n"
+     "assign x_btb_set_src_addr = d_pc;\nassign x_btb_set_target_addr = x_jump_target;\nassign x_btb_set_src_size = fd_cir_is_32bit;\n"))
+# With a stage D (before four_stage() renames decode's signals; @D_PC@ stays decode's). See "predictor" in the module doc.
+BP_FOUR = (
+    ("wire              x_branch_was_predicted = 1'b0; // for the RVFI monitor\n"
+     "wire              x_predbranch_refetch = 1'b0;   // for the RVFI monitor\n",
+     "wire              x_predbranch_refetch = d_refetch;\n"),
+    (BP_THREE[1][0],
+     "// The predictor remembers the last backward branch that jumped, from D (a guess) or from X. It changes only together\n"
+     "// with the jump, which flushes every instruction fetched with the old entry. A refetch must clear it, or it repeats.\n"
+     "assign x_btb_set = f_jump_now && (x_has_jump ? d_addr_offs[W_ADDR - 1] && d_branchcond != BCOND_ALWAYS : d_is_backbr);\n"
+     "assign x_btb_clear = d_fence_i || x_flush || x_predbranch_refetch && x_jump_req && f_jump_rdy;\n"
+     "assign x_btb_set_src_addr = x_has_jump ? d_pc : @D_PC@;\nassign x_btb_set_target_addr = f_jump_target;\n"
+     "assign x_btb_set_src_size = x_has_jump ? dx_is_32bit : fd_cir_is_32bit;\n"))
+# (old, new) in EARLY_JUMP, after the others
+EARLY_BP = (
+    ("wire x_has_jump  = dx_branchcond != BCOND_NEVER;\n",
+     "wire x_has_jump  = dx_branchcond != BCOND_NEVER;\n"
+     "// The fetch has already followed this branch; or only half of the instruction is tagged as it, and X fetches it again\n"
+     "wire d_refetch   = !d_starved && fd_cir_is_32bit && ^fd_cir_predbranch;\n"
+     "wire d_predicted = fd_cir_predbranch[0] && !d_refetch;\n"),
+    ("!d_jump_done && !x_has_jump &&", "!d_jump_done && !x_has_jump && !d_predicted && !d_refetch &&"),
+    ("	!d_jumped                        ? d_branchcond_true :\n", "	!d_jumped && !d_predicted        ? d_branchcond_true :\n"))
+
+
+def predictor(p, txt):
+    """Add the branch predictor to the three-stage core, or what four_stage() makes the four-stage one's from."""
+    what = "core template changed: review predictor()"
+    for old, new in BP_FOUR if "D" in p["stages"] else BP_THREE:
+        txt = replace_once(txt, old, new, what)
+    if p["fetch_queue"] == "lutram" and "D" not in p["stages"]:  # the queue relies on it; a waiting jump is sent again, so nothing else changes
+        txt = replace_once(txt, "assign x_btb_set = x_jump_req_unchecked &&", "assign x_btb_set = f_jump_now && !m_trap_enter_vld && x_jump_req_unchecked &&", what)
+    return replace_once(txt, "assign x_instr_ret = |df_cir_use &&", "assign x_instr_ret = |df_cir_use && !x_predbranch_refetch &&", what)
+
+
 def four_stage(p, txt):
     """Three-stage core -> F, D, X, M (see the module doc)."""
-    dx_regs = {**DX_REGS, **(DX_ZCMP if p["zcmp"] else {})}
+    dx_regs = {**DX_REGS, **(DX_ZCMP if p["zcmp"] else {}), **(dict(d_refetch=("1", "1'b0")) if p["bp"] else {})}
     early = p["early_jump"] != "none"
     early_jump = EARLY_JUMP
     what = "core template changed: review four_stage()"
@@ -531,6 +597,9 @@ def four_stage(p, txt):
         for old, new in EARLY_ZCMP:
             early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
         head = replace_once(head, "wire x_stall;\n", "wire x_stall;\nwire d_ret_wait; // D keeps a micro-op return until its jump is out\n", what)
+    if p["bp"]:
+        for old, new in EARLY_BP:
+            early_jump = replace_once(early_jump, old, new, "EARLY_JUMP")
     if p["early_jump"] == "static_ret":
         x = replace_once(x, "`ifdef RISCV_FORMAL\n", RA_COPY + "`ifdef RISCV_FORMAL\n", what)
         x = replace_once(x, "reg  [W_REGADDR-1:0] xm_rd;\n", "", what)
@@ -702,6 +771,64 @@ end
     return t
 
 
+OPERAND_SWAP = """\
+// Instructions whose operands can change places: add, xor, or, and, xnor, mul, mulh, mulhu, min, max, beq, bne.
+// Their rs1 and rs2 do so if rs2 is the result of the instruction ahead: only rs1 has a path from M.
+wire d_commutes =
+	fd_cir[6:2] == 5'b11000 ? fd_cir[14:13] == 2'b00 :
+	fd_cir[6:2] == 5'b01100 && (
+		fd_cir[31:25] == 7'h00 ? fd_cir[14:12] == 3'h0 || fd_cir[14] && fd_cir[13:12] != 2'b01 :
+		fd_cir[31:25] == 7'h01 ? fd_cir[14:12] == 3'h0 || fd_cir[14:12] == 3'h1 || fd_cir[14:12] == 3'h3 :
+		fd_cir[31:25] == 7'h05 ? fd_cir[14] :
+		fd_cir[31:25] == 7'h20 && fd_cir[14:12] == 3'h4);
+wire d_swap = d_commutes && |dx_rd && dx_rd == (d_rs2_raw & REGADDR_MASK);
+wire [W_REGADDR-1:0] d_opr1 = d_swap ? d_rs2_raw : d_rs1_raw;
+wire [W_REGADDR-1:0] d_opr2 = d_swap ? d_rs1_raw : d_rs2_raw;
+wire [W_DATA-1:0] d_rs2_rdata = regs[d_rs2_raw];
+
+"""
+
+
+def operand_swap(txt):
+    """operand_swap, applied to a core with operand_hold = capture. The register file is read as before and the values
+    change places behind it, as an early return uses what rs1 reads."""
+    what = "capture() changed: review operand_swap()"
+    for old, new in (
+            ("always @ (posedge clk) begin\n	if (!x_hold) begin\n		dx_cir <= fd_cir;\n",
+             OPERAND_SWAP + "always @ (posedge clk) begin\n	if (!x_hold) begin\n"
+             "		dx_cir <= {fd_cir[31:25], d_opr2, d_opr1, fd_cir[14:0]};\n"),
+            ("			dx_rs1_used <= |d_rs1;\n			dx_rs2_used <= |d_rs2;\n",
+             "			dx_rs1_used <= d_swap ? |d_rs2 : |d_rs1;\n			dx_rs2_used <= d_swap ? |d_rs1 : |d_rs2;\n"),
+            ("|(d_rs1_raw & REGADDR_MASK) && m_stall && xm_rd == (d_rs1_raw & REGADDR_MASK)",
+             "|(d_opr1 & REGADDR_MASK) && m_stall && xm_rd == (d_opr1 & REGADDR_MASK)"),
+            ("|(d_rs1_raw & REGADDR_MASK) && !m_trap_enter_soon && dx_rd == (d_rs1_raw & REGADDR_MASK)",
+             "|(d_rs1_raw & REGADDR_MASK) && !m_trap_enter_soon && dx_rd == (d_rs1_raw & REGADDR_MASK) ||\n"
+             "			                 d_swap && !m_trap_enter_soon"),
+            ("x_operand_hold ? d_rs1_predecoded : d_rs1_raw & REGADDR_MASK;", "x_operand_hold ? d_rs1_predecoded : d_opr1 & REGADDR_MASK;"),
+            ("x_operand_hold ? d_rs2_predecoded : d_rs2_raw & REGADDR_MASK;", "x_operand_hold ? d_rs2_predecoded : d_opr2 & REGADDR_MASK;"),
+            ("if (!x_operand_hold && ~|(d_rs1_raw & REGADDR_MASK))", "if (!x_operand_hold && ~|(d_opr1 & REGADDR_MASK))"),
+            ("if (!x_operand_hold && !d_alusrc_b && ~|(d_rs2_raw & REGADDR_MASK))", "if (!x_operand_hold && !d_alusrc_b && ~|(d_opr2 & REGADDR_MASK))"),
+            ("opreg_rs1_hit ? m_result : d_rs1_rdata;", "opreg_rs1_hit ? m_result : d_swap ? d_rs2_rdata : d_rs1_rdata;"),
+            ("opreg_rs2_hit ? m_result : regs[d_rs2_raw];", "opreg_rs2_hit ? m_result : d_swap ? d_rs1_rdata : d_rs2_rdata;")):
+        txt = replace_once(txt, old, new, what)
+    return txt
+
+
+# The monitor reports the operands as the instruction names them
+SWAP_MONITOR = """\
+reg rvfm_x_swap, rvfm_m_swap, rvfi_swap_r;
+always @ (posedge clk) begin
+	if (!x_hold) rvfm_x_swap <= d_swap;
+	if (!x_stall) rvfm_m_swap <= rvfm_x_swap;
+	rvfi_swap_r <= rvfm_m_swap;
+end
+assign rvfi_rs1_addr = rvfi_swap_r ? rvfi_rs2_addr_r : rvfi_rs1_addr_r;
+assign rvfi_rs2_addr = rvfi_swap_r ? rvfi_rs1_addr_r : rvfi_rs2_addr_r;
+assign rvfi_rs1_rdata = rvfi_swap_r ? rvfi_rs2_rdata_r : rvfi_rs1_rdata_r;
+assign rvfi_rs2_rdata = rvfi_swap_r ? rvfi_rs1_rdata_r : rvfi_rs2_rdata_r;
+"""
+
+
 CAPTURE_MONITOR = """\
 // The last result written, for the monitor only: the core keeps no copy
 reg [4:0]  mw_rd;
@@ -731,13 +858,14 @@ def monitor_text(p):
     what = "hazard3_rvfi_monitor.vh changed: review monitor_text()"
     if "D" in p["stages"]:
         early = p["early_jump"] != "none"
+        jumped, target = ("d_jumped || d_predicted && (d_branchcond_true == BCOND_ZERO || d_branchcond_true == BCOND_NZERO)", "d_jumped ? d_jump_target : d_btb_target_addr") if p["bp"] else ("d_jumped", "d_jump_target")
         for old, new in (
                 ("wire rvfm_x_valid = fd_cir_vld >= 2 || (fd_cir_vld >= 1 && fd_cir_raw[1:0] != 2'b11);",
                  "wire rvfm_x_valid = dx_vld;\n\n// D's instruction as fetched, and where its early jump went\n"
                  "reg [31:0] rvfm_x_raw;\nreg        rvfm_x_early;\nreg [31:0] rvfm_x_early_target;\n"
                  "always @ (posedge clk) begin\n\tif (!x_hold) begin\n\t\trvfm_x_raw <= fd_cir_raw;\n"
-                 f"\t\trvfm_x_early <= {'d_jumped' if early else chr(49) + chr(39) + 'b0'};\n"
-                 f"\t\trvfm_x_early_target <= {'d_jump_target' if early else '32' + chr(39) + 'd0'};\n\tend\nend"),
+                 f"\t\trvfm_x_early <= {jumped if early else chr(49) + chr(39) + 'b0'};\n"
+                 f"\t\trvfm_x_early_target <= {target if early else '32' + chr(39) + 'd0'};\n\tend\nend"),
                 ("rvfm_m_valid <= |df_cir_use &&", "rvfm_m_valid <= dx_vld &&"),
                 ("{fd_cir_raw[31:16] & {16{df_cir_use[1]}}, fd_cir_raw[15:0]}", "{rvfm_x_raw[31:16] & {16{dx_is_32bit}}, rvfm_x_raw[15:0]}" if p["c"] else "rvfm_x_raw"),
                 ("	if (d_rd != 5'h0)", "	if (dx_rd != 5'h0)"),
@@ -758,9 +886,9 @@ def monitor_text(p):
                     ("if (!(fd_cir_is_uop && fd_cir_uop_atomic)) begin", "if (!dx_uninterruptible) begin"),
                     ("(x_stall || (fd_cir_is_uop && fd_cir_uop_nonfinal))", "x_stall"),
                     ("!x_stall && !(fd_cir_is_uop && fd_cir_uop_nonfinal)", "!x_stall"),
-                    ("		rvfm_x_early <= d_jumped;\n		rvfm_x_early_target <= d_jump_target;\n",
+                    (f"		rvfm_x_early <= {jumped};\n		rvfm_x_early_target <= {target};\n",
                      "		if (!(d_uninterruptible && !d_no_pc_increment)) begin // the last micro-op keeps the return's\n"
-                     "			rvfm_x_early <= d_jumped;\n			rvfm_x_early_target <= d_jump_target;\n		end\n")):
+                     f"			rvfm_x_early <= {jumped};\n			rvfm_x_early_target <= {target};\n		end\n")):
                 txt = replace_once(txt, old, new, what)
         if p["a"]:  # the word an AMO reads replaces rs2
             txt = replace_once(txt, "|dx_rs2 ? x_rs2_bypass", "|dx_rs2 ? (x_amo_phase != 3'h0 && rvfm_amo_replaced ? rvfm_amo_rs2 : x_rs2_bypass)", what)
@@ -770,6 +898,9 @@ def monitor_text(p):
                    "	else if (x_amo_phase == 3'h2 && bus_aph_ready_d && !m_trap_enter_soon) rvfm_amo_replaced <= 1'b1;\nend\n\n" + txt)
         if p["operand_hold"] == "capture":
             txt = CAPTURE_MONITOR + txt
+        if p["operand_swap"]:
+            txt = replace_once(txt, "assign rvfi_rs1_addr = rvfi_rs1_addr_r;\nassign rvfi_rs2_addr = rvfi_rs2_addr_r;\n"
+                               "assign rvfi_rs1_rdata = rvfi_rs1_rdata_r;\nassign rvfi_rs2_rdata = rvfi_rs2_rdata_r;\n", SWAP_MONITOR, what)
         return txt
     for old, new in (
             # The instruction behind a jump is squashed:
@@ -1318,6 +1449,8 @@ def core_text(p):
         txt = pmp(txt)
     if p["zcmp"]:
         txt = zcmp(p, txt)
+    if p["bp"]:
+        txt = predictor(p, txt)
     if "D" in p["stages"]:
         txt = four_stage(p, txt)
         if p["m"]:
@@ -1326,6 +1459,8 @@ def core_text(p):
         txt = capture(p, atomics_capture(txt) if p["a"] else txt)
         if p["a"]:
             txt = atomics_operands(txt)
+    if p["operand_swap"]:
+        txt = operand_swap(txt)
     if p["csr_storage"] == "lutram":
         x = "dx" if "D" in p["stages"] else "d"
         what = "core changed: review csr_busy"
@@ -1899,6 +2034,22 @@ end
 """
 
 
+# With the branch predictor. The core changes the remembered branch only together with an accepted jump. So the second
+# half of a branch that lies across two words is always fetched right after the first, and no fetched word is without a
+# valid half, which the one-bit pointers rely on.
+QUEUE_RELATION_BP = """
+always @ (*) assume (!btb_set || jump_target_vld && gold_jump_target_rdy);
+always @ (*) if (rst_n) begin
+	assert (gold_aph[1]);
+	assert (|gold_dhw);
+	assert (!gold_vld[0] || |gold_vh0);
+	assert (!gold_vld[1] || |gold_vh1);
+	assert (!gold_prev || gold_aph[0]);
+	assert (!gold_prev || !gold_bvld || gold_size && gold_src[1] && gold_faddr[31:2] == gold_src[31:2] + 30'd1);
+end
+"""
+
+
 def queue(name, mutate=None):
     """Prove the generated fetch unit equal to Hazard3's."""
     p = build(name)
@@ -1911,10 +2062,14 @@ def queue(name, mutate=None):
     return unit_equal(
         p, "hazard3_frontend", frontend_source(), frontend_text(), same,
         dict(vld=(2, "{fifo_valid[1], fifo_valid[0]}"), pending=(2, "pending_fetches"), flushing=(2, "ctr_flush_pending"),
-             hold=(1, "mem_addr_hold"), q0=(32, "fifo_mem[0]"), q1=(32, "fifo_mem[1]")),
+             hold=(1, "mem_addr_hold"), q0=(32, "fifo_mem[0]"), q1=(32, "fifo_mem[1]"),
+             **(dict(aph=(2, "mem_aph_hwvld"), dhw=(2, "mem_data_hwvld"), vh0=(2, "fifo_valid_hw[0]"), vh1=(2, "fifo_valid_hw[1]"),
+                     prev=(1, "btb_prev_start_of_overhanging"), bvld=(1, "btb_valid"), size=(1, "btb_src_size"),
+                     src=(32, "btb_src_addr"), faddr=(32, "fetch_addr")) if p["bp"] else {})),
         dict(wptr=(1, "fifo_wptr"), rptr=(1, "fifo_rptr"), q0=(32, "fifo_ram[0]"), q1=(32, "fifo_ram[1]")),
-        QUEUE_RELATION, extra=["hazard3_instr_decompress.v"], mutate=mutate,
-        inner=["have_decompress.decomp.have_uop_ctr.uop_ctr_r"] if gen_configs.CONFIGS[p["base"]].get("EXTENSION_ZCMP") else ())
+        QUEUE_RELATION + (QUEUE_RELATION_BP if p["bp"] else ""), extra=["hazard3_instr_decompress.v"], mutate=mutate,
+        inner=(["have_decompress.decomp.have_uop_ctr.uop_ctr_r"] if gen_configs.CONFIGS[p["base"]].get("EXTENSION_ZCMP") else []) +
+              ([f"have_btb.btb_{x}_r" for x in ("src_addr", "src_size", "target_addr", "valid")] if p["bp"] else []))
 
 
 # The assumptions are what the core guarantees: accesses are gated versions of the *_soon strobes, and
